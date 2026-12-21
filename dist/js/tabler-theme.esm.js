@@ -1,5 +1,5 @@
 /*!
-* Tabler v1.7.1 (https://tabler.io)
+* Tabler v1.8.5 (https://tabler.io)
 * Copyright 2018-2026 The Tabler Authors
 * Copyright 2018-2026 codecalm.net Paweł Kuna
 * Licensed under MIT (https://github.com/tabler/tabler/blob/master/LICENSE)
@@ -34,7 +34,7 @@ var themeDefaults = {
 */
 var params = new URLSearchParams(window.location.search);
 var prefersDark = window.matchMedia("(prefers-color-scheme: dark)");
-var VALUE_PATTERN = /^[a-z0-9-]{1,32}$/;
+var VALUE_PATTERN = /^[a-z0-9.-]{1,32}$/;
 var storage = {
 	get(key) {
 		try {
@@ -49,6 +49,7 @@ var storage = {
 		} catch {}
 	}
 };
+var initialTheme = themeDefaults.theme;
 for (const key in themeDefaults) {
 	const param = params.get(key);
 	let selectedValue;
@@ -60,12 +61,19 @@ for (const key in themeDefaults) {
 		const serverValue = document.documentElement.getAttribute("data-bs-" + key);
 		selectedValue = storedTheme ?? serverValue ?? themeDefaults[key];
 	}
+	if (key === "theme") initialTheme = selectedValue;
 	if (key === "theme" && selectedValue === "auto") selectedValue = prefersDark.matches ? "dark" : "light";
 	if (selectedValue !== themeDefaults[key]) document.documentElement.setAttribute("data-bs-" + key, selectedValue);
 	else document.documentElement.removeAttribute("data-bs-" + key);
 }
+var closedBanners = (storage.get("tabler-banner") ?? "").split(" ").filter((id) => VALUE_PATTERN.test(id));
+if (closedBanners.length) try {
+	const sheet = new CSSStyleSheet();
+	sheet.replaceSync(closedBanners.map((id) => `[data-bs-banner-id="${id}"],[data-tblr-banner-id="${id}"]`).join() + "{display:none!important}");
+	document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+} catch {}
 prefersDark.addEventListener("change", (event) => {
-	if ((storage.get("tabler-theme") ?? "auto") === "auto") {
+	if ((storage.get("tabler-theme") ?? initialTheme) === "auto") {
 		if (event.matches) document.documentElement.setAttribute("data-bs-theme", "dark");
 		else document.documentElement.removeAttribute("data-bs-theme");
 	}

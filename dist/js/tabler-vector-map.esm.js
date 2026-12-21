@@ -1,5 +1,5 @@
 /*!
-* Tabler v1.7.1 (https://tabler.io)
+* Tabler v1.8.5 (https://tabler.io)
 * Copyright 2018-2026 The Tabler Authors
 * Copyright 2018-2026 codecalm.net Paweł Kuna
 * Licensed under MIT (https://github.com/tabler/tabler/blob/master/LICENSE)
@@ -70,27 +70,25 @@ var getElement = (object) => {
 	if (typeof object === "string" && object.length > 0) return document.querySelector(parseSelector(object));
 	return null;
 };
-var isVisible = (element) => {
-	if (!isElement(element) || element.getClientRects().length === 0) return false;
-	const elementIsVisible = getComputedStyle(element).getPropertyValue("visibility") === "visible";
-	const closedDetails = element.closest("details:not([open])");
-	if (!closedDetails) return elementIsVisible;
-	if (closedDetails !== element) {
-		const summary = element.closest("summary");
-		if (summary && summary.parentNode !== closedDetails) return false;
-		if (summary === null) return false;
-	}
-	return elementIsVisible;
-};
-var isDisabled = (element) => {
-	if (!element || element.nodeType !== Node.ELEMENT_NODE) return true;
-	if (element.classList.contains("disabled")) return true;
-	if ("disabled" in element && typeof element.disabled !== "undefined") return Boolean(element.disabled);
-	return element.hasAttribute("disabled") && element.getAttribute("disabled") !== "false";
-};
 var getjQuery = () => {
 	if (window.jQuery && !document.body.hasAttribute("data-bs-no-jquery") && !document.body.hasAttribute("data-tblr-no-jquery")) return window.jQuery;
 	return null;
+};
+var DOMContentLoadedCallbacks = [];
+var runDOMContentLoadedCallback = (callback) => {
+	try {
+		callback();
+	} catch (error) {
+		console.error(error);
+	}
+};
+var onDOMContentLoaded = (callback) => {
+	if (document.readyState === "loading") {
+		if (!DOMContentLoadedCallbacks.length) document.addEventListener("DOMContentLoaded", () => {
+			for (const domCallback of DOMContentLoadedCallbacks) runDOMContentLoadedCallback(domCallback);
+		});
+		DOMContentLoadedCallbacks.push(callback);
+	} else runDOMContentLoadedCallback(callback);
 };
 var execute = (possibleCallback, args = [], defaultValue = possibleCallback) => {
 	return typeof possibleCallback === "function" ? possibleCallback.call(args[0], ...args.slice(1)) : defaultValue;
@@ -140,6 +138,7 @@ var nativeEvents = /* @__PURE__ */ new Set([
 	"mouseover",
 	"mouseout",
 	"mousemove",
+	"dragstart",
 	"selectstart",
 	"selectend",
 	"keydown",
@@ -439,9 +438,18 @@ var BaseComponent = class extends Config {
 		for (const propertyName of Object.getOwnPropertyNames(this)) this[propertyName] = null;
 	}
 	_queueCallback(callback, element, isAnimated = true) {
+		let settle;
+		const promise = new Promise((resolve) => {
+			settle = resolve;
+		});
 		executeAfterTransition(() => {
-			if (this._element) callback();
+			try {
+				settle(this._element ? callback() : void 0);
+			} finally {
+				settle();
+			}
 		}, element, isAnimated);
+		return promise;
 	}
 	_getConfig(config) {
 		config = this._mergeConfigObj(config, this._element);
@@ -468,100 +476,57 @@ var BaseComponent = class extends Config {
 		return `${name}${this.EVENT_KEY}`;
 	}
 };
-// js/src/bootstrap/dom/selector-engine.ts
-/**
-* --------------------------------------------------------------------------
-* Bootstrap dom/selector-engine.ts
-* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-* --------------------------------------------------------------------------
-*/
-var getSelector = (element) => {
-	let selector = element.getAttribute("data-tblr-target") || element.getAttribute("data-bs-target");
-	if (!selector || selector === "#") {
-		let hrefAttribute = element.getAttribute("href");
-		if (!hrefAttribute || !hrefAttribute.includes("#") && !hrefAttribute.startsWith(".")) return null;
-		if (hrefAttribute.includes("#") && !hrefAttribute.startsWith("#")) hrefAttribute = `#${hrefAttribute.split("#")[1]}`;
-		selector = hrefAttribute && hrefAttribute !== "#" ? hrefAttribute.trim() : null;
-	}
-	return selector ? selector.split(",").map((sel) => parseSelector(sel)).join(",") : null;
-};
-var SelectorEngine = {
-	find(selector, element = document.documentElement) {
-		return Array.from(element.querySelectorAll(selector));
-	},
-	findOne(selector, element = document.documentElement) {
-		return element.querySelector(selector);
-	},
-	children(element, selector) {
-		return Array.from(element.children).filter((child) => child.matches(selector));
-	},
-	parents(element, selector) {
-		const parents = [];
-		let ancestor = element.parentNode && element.parentNode.closest(selector);
-		while (ancestor) {
-			parents.push(ancestor);
-			ancestor = ancestor.parentNode && ancestor.parentNode.closest(selector);
-		}
-		return parents;
-	},
-	prev(element, selector) {
-		let previous = element.previousElementSibling;
-		while (previous) {
-			if (previous.matches(selector)) return [previous];
-			previous = previous.previousElementSibling;
-		}
-		return [];
-	},
-	next(element, selector) {
-		let next = element.nextElementSibling;
-		while (next) {
-			if (next.matches(selector)) return [next];
-			next = next.nextElementSibling;
-		}
-		return [];
-	},
-	focusableChildren(element) {
-		const focusables = [
-			"a",
-			"button",
-			"input",
-			"textarea",
-			"select",
-			"details",
-			"[tabindex]",
-			"[contenteditable=\"true\"]"
-		].map((selector) => `${selector}:not([tabindex^="-"])`).join(",");
-		return this.find(focusables, element).filter((el) => !isDisabled(el) && isVisible(el));
-	},
-	getSelectorFromElement(element) {
-		const selector = getSelector(element);
-		if (selector) return SelectorEngine.findOne(selector) ? selector : null;
-		return null;
-	},
-	getElementFromSelector(element) {
-		const selector = getSelector(element);
-		return selector ? SelectorEngine.findOne(selector) : null;
-	},
-	getMultipleElementsFromSelector(element) {
-		const selector = getSelector(element);
-		return selector ? SelectorEngine.find(selector) : [];
-	}
-};
 // js/src/bootstrap/util/component-functions.ts
-/**
-* Creates the component for every element that matches on page load. One
-* element with a broken config must not stop the rest of the bundle, so the
-* error is logged and the loop goes on.
-*/
-var initAll = (selector, Plugin, filter = null) => {
-	for (const element of SelectorEngine.find(selector)) {
-		if (filter && !filter(element)) continue;
-		try {
-			Plugin.getOrCreateInstance(element);
-		} catch (error) {
-			console.error(error);
-		}
+var REGISTRY_KEY = Symbol.for("tabler.plugins");
+var registry = globalThis[REGISTRY_KEY] ??= [];
+var withDescendants = (root, selector = "*") => {
+	const elements = Array.from(root.querySelectorAll(selector));
+	if (root instanceof Element && root.matches(selector)) elements.unshift(root);
+	return elements;
+};
+var logErrors = (callback) => {
+	try {
+		callback();
+	} catch (error) {
+		console.error(error);
 	}
+};
+/**
+* Starts one registration for the markup under `root`: creates the plugin on
+* every matching element and runs `onInit`. One element with a broken config
+* must not stop the rest, so the error is logged and the loop goes on.
+*/
+var initRegistration = ({ selector, Plugin, filter, config, onCreate, onInit }, root) => {
+	if (selector) for (const element of withDescendants(root, selector)) {
+		if (filter && !filter(element)) continue;
+		logErrors(() => {
+			const isNew = !Plugin.getInstance(element);
+			const instance = Plugin.getOrCreateInstance(element, config?.(element));
+			if (isNew) onCreate?.(instance, element);
+		});
+	}
+	if (onInit) logErrors(() => onInit(root));
+};
+/**
+* Remembers the plugin, so `init()` and `dispose()` cover it, and starts it
+* for the whole page at the `when` moment. Without a `selector` the plugin
+* only starts from its triggers, and the registration lets `dispose()` find it.
+*/
+var registerPlugin = (Plugin, options = {}) => {
+	const { when = "import", ...rest } = options;
+	const registration = {
+		Plugin,
+		selector: null,
+		filter: null,
+		config: null,
+		...rest
+	};
+	if (!registry.some((entry) => entry.Plugin === Plugin && entry.selector === registration.selector)) registry.push(registration);
+	if (!registration.selector && !registration.onInit) return;
+	const start = () => initRegistration(registration, document);
+	if (when === "load") window.addEventListener("load", start);
+	else if (when === "ready") onDOMContentLoaded(start);
+	else start();
 };
 // js/src/util/prefers-reduced-motion.ts
 var prefersReducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -585,8 +550,7 @@ var EVENT_SELECTED = `selected${EVENT_KEY}`;
 var EVENT_POINTERMOVE = `pointermove${EVENT_KEY}`;
 var EVENT_POINTERLEAVE = `pointerleave${EVENT_KEY}`;
 var EVENT_POINTERDOWN = `pointerdown${EVENT_KEY}`;
-var EVENT_POINTERUP = `pointerup${EVENT_KEY}`;
-var EVENT_POINTERCANCEL = `pointercancel${EVENT_KEY}`;
+var POINTER_END_EVENTS = ["pointerup", "pointercancel"];
 var EVENT_DBLCLICK = `dblclick${EVENT_KEY}`;
 var EVENT_CLICK = `click${EVENT_KEY}`;
 var CLASS_NAME_SVG = "vector-map-svg";
@@ -696,8 +660,17 @@ var toMarkers = (input) => {
 	});
 	return markers;
 };
+var parseList = (input) => {
+	if (typeof input !== "string") return input;
+	try {
+		return JSON.parse(input);
+	} catch {
+		return input;
+	}
+};
 var toColors = (input) => {
-	const colors = (Array.isArray(input) ? input : []).filter((color) => typeof color === "string" && color.trim() !== "");
+	const list = parseList(input);
+	const colors = (Array.isArray(list) ? list : []).filter((color) => typeof color === "string" && color.trim() !== "");
 	return colors.length < 2 ? [] : colors.slice(0, COLORS_MAX);
 };
 var toLines = (input) => {
@@ -748,6 +721,13 @@ var VectorMap = class VectorMap extends BaseComponent {
 		this._pointers = /* @__PURE__ */ new Map();
 		this._dragged = false;
 		this._selected = null;
+		this._onPointerUp = (event) => {
+			this._pointers.delete(event.pointerId);
+			if (this._pointers.size === 0) {
+				this._element.classList.remove(CLASS_NAME_DRAGGING);
+				this._removePointerEndListeners();
+			}
+		};
 		this._onWheel = (event) => {
 			const { zoom, zoomOnScroll } = this._config;
 			if (!zoom || !zoomOnScroll || !this._isOnMap(event)) return;
@@ -758,7 +738,6 @@ var VectorMap = class VectorMap extends BaseComponent {
 		};
 		if (!this._element) return;
 		this._userConfig = { ...config };
-		this.render();
 		EventHandler.on(this._element, EVENT_POINTERMOVE, (event) => {
 			this._onPointerMove(event);
 		});
@@ -767,9 +746,6 @@ var VectorMap = class VectorMap extends BaseComponent {
 		});
 		EventHandler.on(this._element, EVENT_POINTERDOWN, (event) => {
 			this._onPointerDown(event);
-		});
-		for (const eventName of [EVENT_POINTERUP, EVENT_POINTERCANCEL]) EventHandler.on(this._element, eventName, (event) => {
-			this._onPointerUp(event);
 		});
 		this._element.addEventListener("wheel", this._onWheel, { passive: false });
 		EventHandler.on(this._element, EVENT_CLICK, (event) => {
@@ -782,6 +758,12 @@ var VectorMap = class VectorMap extends BaseComponent {
 			if (event.target.closest(SELECTOR_ACTION)?.getAttribute(ATTRIBUTE_ACTION) === ACTION_ZOOM_IN) this.zoomIn();
 			else this.zoomOut();
 		});
+		try {
+			this.render();
+		} catch (error) {
+			this.dispose();
+			throw error;
+		}
 	}
 	static get Default() {
 		return Default;
@@ -862,6 +844,7 @@ var VectorMap = class VectorMap extends BaseComponent {
 		this._applyColors();
 		this._element.classList.remove(CLASS_NAME_ZOOMABLE, CLASS_NAME_DRAGGING, CLASS_NAME_SELECTABLE);
 		this._element.removeEventListener("wheel", this._onWheel);
+		this._removePointerEndListeners();
 		super.dispose();
 	}
 	_configAfterMerge(config) {
@@ -1057,10 +1040,10 @@ var VectorMap = class VectorMap extends BaseComponent {
 		if (this._pointers.size === 0) this._dragged = false;
 		this._pointers.set(event.pointerId, [event.clientX, event.clientY]);
 		cancelAnimationFrame(this._frame);
+		for (const type of POINTER_END_EVENTS) document.addEventListener(type, this._onPointerUp);
 	}
-	_onPointerUp(event) {
-		this._pointers.delete(event.pointerId);
-		if (this._pointers.size === 0) this._element.classList.remove(CLASS_NAME_DRAGGING);
+	_removePointerEndListeners() {
+		for (const type of POINTER_END_EVENTS) document.removeEventListener(type, this._onPointerUp);
 	}
 	_drag(event) {
 		const previous = this._pointers.get(event.pointerId);
@@ -1232,7 +1215,7 @@ var VectorMap = class VectorMap extends BaseComponent {
 * Data API implementation
 */
 var init = () => {
-	initAll(SELECTOR_DATA_TOGGLE, VectorMap);
+	registerPlugin(VectorMap, { selector: SELECTOR_DATA_TOGGLE });
 };
 if (document.readyState === "complete") init();
 else {

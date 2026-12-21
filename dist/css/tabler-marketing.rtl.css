@@ -1,5 +1,5 @@
 /*!
- * Tabler Marketing v1.7.1 (https://tabler.io)
+ * Tabler Marketing v1.8.5 (https://tabler.io)
  * Copyright 2018-2026 The Tabler Authors
  * Copyright 2018-2026 codecalm.net Paweł Kuna
  * Licensed under MIT (https://github.com/tabler/tabler/blob/master/LICENSE)
@@ -81,8 +81,8 @@
 
 .browser-header {
   padding: 0.25rem 1rem;
-  background: var(--tblr-bg-surface-tertiary) linear-gradient(to bottom, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.03));
-  border-bottom: 1px solid var(--tblr-border-color);
+  background: var(--tblr-fill-quaternary, var(--tblr-bg-surface-tertiary)) linear-gradient(to bottom, transparent, var(--tblr-fill-tertiary));
+  border-bottom: var(--tblr-border-width) var(--tblr-border-style) var(--tblr-border-color);
   border-radius: calc(var(--tblr-border-radius-lg) - 1px) calc(var(--tblr-border-radius-lg) - 1px) 0 0;
 }
 
@@ -91,14 +91,19 @@
   margin-inline-end: 3rem;
 }
 
+.browser-dots-colored {
+  --tblr-browser-dot-close: #fb6058;
+  --tblr-browser-dot-minimize: #fcbe3b;
+  --tblr-browser-dot-zoom: #2ccb4c;
+}
 .browser-dots-colored .browser-dot:nth-child(1) {
-  background: #fb6058;
+  background: var(--tblr-browser-dot-close);
 }
 .browser-dots-colored .browser-dot:nth-child(2) {
-  background: #fcbe3b;
+  background: var(--tblr-browser-dot-minimize);
 }
 .browser-dots-colored .browser-dot:nth-child(3) {
-  background: #2ccb4c;
+  background: var(--tblr-browser-dot-zoom);
 }
 
 .browser-dot {
@@ -107,7 +112,7 @@
   height: 0.75rem;
   margin-inline-end: 0.5rem;
   background: var(--tblr-border-color);
-  border: 1px solid var(--tblr-border-active-color);
+  border: var(--tblr-border-width) var(--tblr-border-style) var(--tblr-border-active-color);
   border-radius: var(--tblr-border-radius-pill);
 }
 
@@ -123,7 +128,7 @@
   text-decoration: none;
   cursor: pointer;
   background-image: linear-gradient(to bottom, var(--tblr-bg-surface), var(--tblr-bg-surface-secondary));
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.05), 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--tblr-shadow-color) 12.5%, transparent), 0 1px 2px 0 color-mix(in oklab, var(--tblr-shadow-color) 12.5%, transparent);
   border-radius: var(--tblr-border-radius);
 }
 .browser-input:hover {
@@ -175,12 +180,12 @@
 
 .section-primary {
   --section-bg: var(--tblr-primary);
-  color: #fff;
+  color: var(--tblr-primary-fg);
 }
 
 .section-dark {
   --section-bg: var(--tblr-dark);
-  color: #fff;
+  color: var(--tblr-dark-fg);
 }
 
 .section-header {

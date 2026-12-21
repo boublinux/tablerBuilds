@@ -29,6 +29,9 @@
 	<loc>https://preview.tabler.io/tour.html</loc>
 </url>
 <url>
+	<loc>https://preview.tabler.io/toggler.html</loc>
+</url>
+<url>
 	<loc>https://preview.tabler.io/toasts.html</loc>
 </url>
 <url>
@@ -135,6 +138,9 @@
 </url>
 <url>
 	<loc>https://preview.tabler.io/photogrid.html</loc>
+</url>
+<url>
+	<loc>https://preview.tabler.io/phone-input.html</loc>
 </url>
 <url>
 	<loc>https://preview.tabler.io/payment-providers.html</loc>
@@ -260,6 +266,9 @@
 	<loc>https://preview.tabler.io/invoice.html</loc>
 </url>
 <url>
+	<loc>https://preview.tabler.io/input-mask.html</loc>
+</url>
+<url>
 	<loc>https://preview.tabler.io/inline-player.html</loc>
 </url>
 <url>
@@ -297,6 +306,9 @@
 </url>
 <url>
 	<loc>https://preview.tabler.io/flags.html</loc>
+</url>
+<url>
+	<loc>https://preview.tabler.io/file-icon.html</loc>
 </url>
 <url>
 	<loc>https://preview.tabler.io/faq.html</loc>
@@ -347,10 +359,22 @@
 	<loc>https://preview.tabler.io/confetti.html</loc>
 </url>
 <url>
+	<loc>https://preview.tabler.io/combobox.html</loc>
+</url>
+<url>
 	<loc>https://preview.tabler.io/colors.html</loc>
 </url>
 <url>
+	<loc>https://preview.tabler.io/colors-contrast.html</loc>
+</url>
+<url>
 	<loc>https://preview.tabler.io/colorpicker.html</loc>
+</url>
+<url>
+	<loc>https://preview.tabler.io/code.html</loc>
+</url>
+<url>
+	<loc>https://preview.tabler.io/code-block.html</loc>
 </url>
 <url>
 	<loc>https://preview.tabler.io/clipboard.html</loc>
@@ -368,6 +392,9 @@
 	<loc>https://preview.tabler.io/changelog.html</loc>
 </url>
 <url>
+	<loc>https://preview.tabler.io/cart.html</loc>
+</url>
+<url>
 	<loc>https://preview.tabler.io/carousel.html</loc>
 </url>
 <url>
@@ -375,6 +402,9 @@
 </url>
 <url>
 	<loc>https://preview.tabler.io/cards-masonry.html</loc>
+</url>
+<url>
+	<loc>https://preview.tabler.io/cards-bento.html</loc>
 </url>
 <url>
 	<loc>https://preview.tabler.io/card-gradients.html</loc>
@@ -392,6 +422,9 @@
 	<loc>https://preview.tabler.io/billing.html</loc>
 </url>
 <url>
+	<loc>https://preview.tabler.io/banner.html</loc>
+</url>
+<url>
 	<loc>https://preview.tabler.io/badges.html</loc>
 </url>
 <url>
@@ -399,9 +432,6 @@
 </url>
 <url>
 	<loc>https://preview.tabler.io/auth-lock.html</loc>
-</url>
-<url>
-	<loc>https://preview.tabler.io/all-elements.html</loc>
 </url>
 <url>
 	<loc>https://preview.tabler.io/alerts.html</loc>

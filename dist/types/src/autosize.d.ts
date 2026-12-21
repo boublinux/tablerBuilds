@@ -27,6 +27,7 @@ declare class Autosize extends BaseComponent {
     static get DefaultType(): Record<keyof ComponentConfig, string>;
     static get NAME(): string;
     update(): void;
+    _scrolledAncestors(): Array<[Element, number]>;
     dispose(): void;
 }
 export default Autosize;

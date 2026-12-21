@@ -59,7 +59,7 @@ type ComponentConfig = {
 type ComponentConfigInput = Partial<ComponentConfig> & Record<string, unknown>;
 type ChangeEventArgs = {
     dates: string[];
-    event: MouseEvent;
+    event: Event;
 };
 /**
  * Class definition
@@ -90,7 +90,12 @@ declare class Datepicker extends BaseComponent {
     _themeObserver: MutationObserver | null;
     _onFocusIn: ((event: Event) => void) | null;
     _onResize: () => void;
+    _onPopupFocusIn: (event: Event) => void;
+    _onInputChange: (event: Event) => void;
     _selectedDates: string[];
+    _initialBoundValue: string;
+    _initialText: string;
+    _offFormReset: (() => void) | null;
     constructor(element: ElementSelector, config?: ComponentConfigInput);
     static get Default(): ComponentConfig;
     static get DefaultType(): Record<keyof ComponentConfig, string>;
@@ -104,6 +109,9 @@ declare class Datepicker extends BaseComponent {
     getSelectedDates(): string[];
     setSelectedDates(dates: DatesArr): void;
     _initCalendar(): void;
+    _form(): HTMLFormElement | null;
+    _handleFormReset(): void;
+    _readInitialSelection(): void;
     _updateDisplayWithSelectedDates(): void;
     _writeSelection(selectedDates: string[]): void;
     _resolveBoundInput(): HTMLInputElement | null;
@@ -125,6 +133,11 @@ declare class Datepicker extends BaseComponent {
     _dateSeparator(): string;
     _formatDateForInput(selectedDates: string[]): string;
     _parseInputValue(): void;
+    _readDates(value: string, pattern: string | null): string[] | null;
+    _localePattern(): string | null;
+    _handleInputChange(event: Event): void;
+    _isInRange(date: string): boolean;
+    _limit(value: DateAny | null | undefined): string | null;
     _select(dates: string[]): void;
     _toIsoDate(value: Date | number | string): string;
 }

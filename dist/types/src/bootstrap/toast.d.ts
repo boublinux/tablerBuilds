@@ -22,8 +22,8 @@ declare class Toast extends BaseComponent {
     static get Default(): ComponentConfig;
     static get DefaultType(): Record<keyof ComponentConfig, string>;
     static get NAME(): string;
-    show(): void;
-    hide(): void;
+    show(): Promise<void> | void;
+    hide(): Promise<void> | void;
     dispose(): void;
     isShown(): boolean;
     _maybeScheduleHide(): void;

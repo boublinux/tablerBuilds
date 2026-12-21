@@ -52,6 +52,7 @@ declare class Tooltip extends BaseComponent {
     _config: ComponentConfig;
     _isEnabled: boolean;
     _timeout: ReturnType<typeof setTimeout>;
+    _settleTimeout?: () => void;
     _isHovered: boolean | null;
     _activeTrigger: Record<string, boolean>;
     _popper: Popper.Instance | null;
@@ -59,6 +60,9 @@ declare class Tooltip extends BaseComponent {
     _newContent: TooltipContentMap | null;
     tip: HTMLElement | null;
     _hideModalHandler: () => void;
+    _isHoverable: boolean;
+    _escapeHandler: (event: KeyboardEvent) => void;
+    _tipHandler: (event: Event) => void;
     constructor(element: HTMLElement | string, config?: ComponentConfigInput);
     static get Default(): ComponentConfig;
     static get DefaultType(): Record<keyof ComponentConfig, string>;
@@ -66,10 +70,10 @@ declare class Tooltip extends BaseComponent {
     enable(): void;
     disable(): void;
     toggleEnabled(): void;
-    toggle(): void;
+    toggle(): Promise<void> | void;
     dispose(): void;
-    show(): void;
-    hide(): void;
+    show(): Promise<void> | void;
+    hide(): Promise<void> | void;
     update(): void;
     _isWithContent(): boolean;
     _getTipElement(): HTMLElement | null;
@@ -89,17 +93,18 @@ declare class Tooltip extends BaseComponent {
     _getPopperConfig(attachment: string): Partial<Popper.Options>;
     _setListeners(): void;
     _fixTitle(): void;
-    _enter(): void;
-    _leave(): void;
+    _enter(): Promise<void>;
+    _leave(): Promise<void>;
     _getDelay(): {
         show: number;
         hide: number;
     };
-    _setTimeout(handler: () => void, timeout: number): void;
+    _setTimeout(handler: () => Promise<void> | void, timeout: number): Promise<void>;
     _isWithActiveTrigger(): boolean;
     _getConfig(config?: ComponentConfigInput): ComponentConfig;
     _configAfterMerge(config: ComponentConfig): ComponentConfig;
     _getDelegateConfig(): ComponentConfigInput;
+    _toggleTipListeners(tip: HTMLElement | null, add: boolean): void;
     _disposePopper(): void;
     static jQueryInterface(this: JQueryCollectionLike, config?: unknown): unknown;
 }

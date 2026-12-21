@@ -10,9 +10,9 @@ declare class Tab extends BaseComponent {
     _parent: HTMLElement | null;
     constructor(element: HTMLElement | string);
     static get NAME(): string;
-    show(): void;
-    _activate(element: HTMLElement | null, relatedElem?: HTMLElement | null): void;
-    _deactivate(element: HTMLElement | null, relatedElem?: HTMLElement | null): void;
+    show(): Promise<void> | void;
+    _activate(element: HTMLElement | null, relatedElem?: HTMLElement | null): Promise<void>;
+    _deactivate(element: HTMLElement | null, relatedElem?: HTMLElement | null): Promise<void>;
     _keydown(event: KeyboardEvent): void;
     _getChildren(): HTMLElement[];
     _getActiveElem(): HTMLElement | null;

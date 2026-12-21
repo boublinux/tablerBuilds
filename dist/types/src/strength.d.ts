@@ -34,6 +34,7 @@ declare class Strength extends BaseComponent {
     _text: HTMLElement | null;
     _emptyText: string;
     _level: StrengthLevel | null;
+    _offFormReset: (() => void) | null;
     _onInput: () => void;
     constructor(element: ElementSelector, config?: ComponentConfigInput);
     static get Default(): ComponentConfig;

@@ -18,6 +18,8 @@ declare const isVisible: (element: Element) => boolean;
 declare const isDisabled: (element: HTMLElement | null | undefined) => boolean;
 declare const findShadowRoot: (element: Node) => ShadowRoot | null;
 declare const noop: () => void;
+declare const resolved: () => Promise<void>;
+declare const settle: (promises: Array<Promise<void>>) => Promise<void>;
 /**
  * Trick to restart an element's animation
  *
@@ -31,4 +33,4 @@ declare const defineJQueryPlugin: (plugin: JQueryPluginStatic) => void;
 declare const execute: (possibleCallback: unknown, args?: unknown[], defaultValue?: unknown) => unknown;
 declare const executeAfterTransition: (callback: () => void, transitionElement: HTMLElement, waitForTransition?: boolean) => void;
 declare const getNextActiveElement: <T>(list: T[], activeElement: T, shouldGetNext: boolean, isCycleAllowed: boolean) => T;
-export { defineJQueryPlugin, execute, executeAfterTransition, findShadowRoot, getElement, getFocusReturnTarget, getjQuery, getNextActiveElement, getTransitionDurationFromElement, getUID, isDisabled, isElement, isRTL, isVisible, noop, onDOMContentLoaded, parseSelector, reflow, restoreFocus, triggerTransitionEnd, toType, };
+export { defineJQueryPlugin, execute, executeAfterTransition, findShadowRoot, getElement, getFocusReturnTarget, getjQuery, getNextActiveElement, getTransitionDurationFromElement, getUID, isDisabled, isElement, isRTL, isVisible, noop, onDOMContentLoaded, parseSelector, reflow, resolved, restoreFocus, settle, triggerTransitionEnd, toType, };

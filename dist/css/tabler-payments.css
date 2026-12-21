@@ -1,18 +1,21 @@
 /*!
- * Tabler Payments v1.7.1 (https://tabler.io)
+ * Tabler Payments v1.8.5 (https://tabler.io)
  * Copyright 2018-2026 The Tabler Authors
  * Copyright 2018-2026 codecalm.net Paweł Kuna
  * Licensed under MIT (https://github.com/tabler/tabler/blob/master/LICENSE)
  */
 .payment {
+  --tblr-payment-height: 2.5rem;
+  --tblr-payment-border-radius: var(--tblr-border-radius);
+  --tblr-payment-box-shadow: 0 0 1px 1px color-mix(in oklab, var(--tblr-shadow-color) 25%, transparent);
   display: inline-block;
-  height: 2.5rem;
+  height: var(--tblr-payment-height);
   aspect-ratio: 1.66666;
   font-style: normal;
   vertical-align: bottom;
   background: no-repeat center/100% 100%;
-  box-shadow: 0 0 1px 1px rgba(0, 0, 0, 0.1);
-  border-radius: var(--tblr-border-radius);
+  box-shadow: var(--tblr-payment-box-shadow);
+  border-radius: var(--tblr-payment-border-radius);
 }
 
 .payment-provider-2c2p {
@@ -1368,31 +1371,31 @@
 }
 
 .payment-xxs {
-  height: 1rem;
+  --tblr-payment-height: 1rem;
 }
 
 .payment-xs {
-  height: 1.25rem;
+  --tblr-payment-height: 1.25rem;
 }
 
 .payment-sm {
-  height: 2rem;
+  --tblr-payment-height: 2rem;
 }
 
 .payment-md {
-  height: 2.5rem;
+  --tblr-payment-height: 2.5rem;
 }
 
 .payment-lg {
-  height: 3rem;
+  --tblr-payment-height: 3rem;
 }
 
 .payment-xl {
-  height: 5rem;
+  --tblr-payment-height: 5rem;
 }
 
 .payment-2xl {
-  height: 7rem;
+  --tblr-payment-height: 7rem;
 }
 
 /*# sourceMappingURL=tabler-payments.css.map */

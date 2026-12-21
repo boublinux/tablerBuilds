@@ -45,6 +45,7 @@ declare class CountUp extends BaseComponent {
     _running: boolean;
     _paused: boolean;
     _started: boolean;
+    _parsed: boolean;
     constructor(element: ElementSelector, config?: ComponentConfigInput);
     static get Default(): ComponentConfig;
     static get DefaultType(): Record<keyof ComponentConfig, string>;
@@ -55,6 +56,7 @@ declare class CountUp extends BaseComponent {
     pauseResume(): void;
     dispose(): void;
     _mergeConfigObj(config?: Record<string, unknown>, element?: HTMLElement): Record<string, unknown>;
+    _observe(): void;
     _observerCallback(entries: IntersectionObserverEntry[]): void;
     _animate(from: number, to: number): void;
     _run(): void;

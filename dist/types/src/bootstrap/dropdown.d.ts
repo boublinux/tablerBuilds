@@ -38,11 +38,12 @@ declare class Dropdown extends BaseComponent {
     static get Default(): ComponentConfig;
     static get DefaultType(): Record<keyof ComponentConfig, string>;
     static get NAME(): string;
-    toggle(): void;
-    show(): void;
-    hide(): void;
+    toggle(): Promise<void> | void;
+    show(): Promise<void> | void;
+    hide(): Promise<void> | void;
     dispose(): void;
     update(): void;
+    _isStatic(): boolean;
     _completeHide(relatedTarget: RelatedTarget): void;
     _getConfig(config?: ComponentConfigInput): ComponentConfig;
     _createPopper(): void;

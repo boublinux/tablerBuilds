@@ -24,9 +24,9 @@ declare class Collapse extends BaseComponent {
     static get Default(): ComponentConfig;
     static get DefaultType(): Record<keyof ComponentConfig, string>;
     static get NAME(): string;
-    toggle(): void;
-    show(): void;
-    hide(): void;
+    toggle(): Promise<void> | void;
+    show(): Promise<void> | void;
+    hide(): Promise<void> | void;
     _isShown(element?: HTMLElement): boolean;
     _configAfterMerge(config: ComponentConfig): ComponentConfig;
     _getDimension(): typeof WIDTH | typeof HEIGHT;

@@ -42,6 +42,7 @@ declare class NavOverflow extends BaseComponent {
     _collapseBelow: number;
     _itemMenus: Map<HTMLElement, HTMLElement>;
     _relocatedMenus: Map<HTMLElement, RelocatedMenu>;
+    _onTabShown: () => void;
     constructor(element: ElementSelector, config?: ComponentConfigInput);
     static get Default(): ComponentConfig;
     static get DefaultType(): Record<keyof ComponentConfig, string>;

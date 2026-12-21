@@ -133,6 +133,7 @@ declare class MapView extends BaseComponent {
     locate(): void;
     toggleFullscreen(): void;
     dispose(): void;
+    _mergeConfigObj(config?: Record<string, unknown>, element?: HTMLElement): Record<string, unknown>;
     _initMap(library: MapLibrary): void;
     _createControls(controls: true | string): void;
     _createMarker(library: MapLibrary, map: MapInstance, element: HTMLElement): MapMarkerInstance;

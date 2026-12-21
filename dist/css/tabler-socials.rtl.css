@@ -1,13 +1,14 @@
 /*!
- * Tabler Socials v1.7.1 (https://tabler.io)
+ * Tabler Socials v1.8.5 (https://tabler.io)
  * Copyright 2018-2026 The Tabler Authors
  * Copyright 2018-2026 codecalm.net Paweł Kuna
  * Licensed under MIT (https://github.com/tabler/tabler/blob/master/LICENSE)
  */
 .social {
+  --tblr-social-size: 2.5rem;
   position: relative;
   display: inline-block;
-  height: 2.5rem;
+  height: var(--tblr-social-size);
   aspect-ratio: 1;
   vertical-align: bottom;
   background: no-repeat center/cover;
@@ -189,30 +190,30 @@
 }
 
 .social-xxs {
-  height: 1rem;
+  --tblr-social-size: 1rem;
 }
 
 .social-xs {
-  height: 1.25rem;
+  --tblr-social-size: 1.25rem;
 }
 
 .social-sm {
-  height: 2rem;
+  --tblr-social-size: 2rem;
 }
 
 .social-md {
-  height: 2.5rem;
+  --tblr-social-size: 2.5rem;
 }
 
 .social-lg {
-  height: 3rem;
+  --tblr-social-size: 3rem;
 }
 
 .social-xl {
-  height: 5rem;
+  --tblr-social-size: 5rem;
 }
 
 .social-2xl {
-  height: 7rem;
+  --tblr-social-size: 7rem;
 }
 /*# sourceMappingURL=tabler-socials.rtl.css.map */

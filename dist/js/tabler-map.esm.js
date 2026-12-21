@@ -1,5 +1,5 @@
 /*!
-* Tabler v1.7.1 (https://tabler.io)
+* Tabler v1.8.5 (https://tabler.io)
 * Copyright 2018-2026 The Tabler Authors
 * Copyright 2018-2026 codecalm.net Paweł Kuna
 * Licensed under MIT (https://github.com/tabler/tabler/blob/master/LICENSE)
@@ -92,6 +92,22 @@ var getjQuery = () => {
 	if (window.jQuery && !document.body.hasAttribute("data-bs-no-jquery") && !document.body.hasAttribute("data-tblr-no-jquery")) return window.jQuery;
 	return null;
 };
+var DOMContentLoadedCallbacks = [];
+var runDOMContentLoadedCallback = (callback) => {
+	try {
+		callback();
+	} catch (error) {
+		console.error(error);
+	}
+};
+var onDOMContentLoaded = (callback) => {
+	if (document.readyState === "loading") {
+		if (!DOMContentLoadedCallbacks.length) document.addEventListener("DOMContentLoaded", () => {
+			for (const domCallback of DOMContentLoadedCallbacks) runDOMContentLoadedCallback(domCallback);
+		});
+		DOMContentLoadedCallbacks.push(callback);
+	} else runDOMContentLoadedCallback(callback);
+};
 var execute = (possibleCallback, args = [], defaultValue = possibleCallback) => {
 	return typeof possibleCallback === "function" ? possibleCallback.call(args[0], ...args.slice(1)) : defaultValue;
 };
@@ -140,6 +156,7 @@ var nativeEvents = /* @__PURE__ */ new Set([
 	"mouseover",
 	"mouseout",
 	"mousemove",
+	"dragstart",
 	"selectstart",
 	"selectend",
 	"keydown",
@@ -439,9 +456,18 @@ var BaseComponent = class extends Config {
 		for (const propertyName of Object.getOwnPropertyNames(this)) this[propertyName] = null;
 	}
 	_queueCallback(callback, element, isAnimated = true) {
+		let settle;
+		const promise = new Promise((resolve) => {
+			settle = resolve;
+		});
 		executeAfterTransition(() => {
-			if (this._element) callback();
+			try {
+				settle(this._element ? callback() : void 0);
+			} finally {
+				settle();
+			}
 		}, element, isAnimated);
+		return promise;
 	}
 	_getConfig(config) {
 		config = this._mergeConfigObj(config, this._element);
@@ -548,20 +574,56 @@ var SelectorEngine = {
 	}
 };
 // js/src/bootstrap/util/component-functions.ts
-/**
-* Creates the component for every element that matches on page load. One
-* element with a broken config must not stop the rest of the bundle, so the
-* error is logged and the loop goes on.
-*/
-var initAll = (selector, Plugin, filter = null) => {
-	for (const element of SelectorEngine.find(selector)) {
-		if (filter && !filter(element)) continue;
-		try {
-			Plugin.getOrCreateInstance(element);
-		} catch (error) {
-			console.error(error);
-		}
+var REGISTRY_KEY = Symbol.for("tabler.plugins");
+var registry = globalThis[REGISTRY_KEY] ??= [];
+var withDescendants = (root, selector = "*") => {
+	const elements = Array.from(root.querySelectorAll(selector));
+	if (root instanceof Element && root.matches(selector)) elements.unshift(root);
+	return elements;
+};
+var logErrors = (callback) => {
+	try {
+		callback();
+	} catch (error) {
+		console.error(error);
 	}
+};
+/**
+* Starts one registration for the markup under `root`: creates the plugin on
+* every matching element and runs `onInit`. One element with a broken config
+* must not stop the rest, so the error is logged and the loop goes on.
+*/
+var initRegistration = ({ selector, Plugin, filter, config, onCreate, onInit }, root) => {
+	if (selector) for (const element of withDescendants(root, selector)) {
+		if (filter && !filter(element)) continue;
+		logErrors(() => {
+			const isNew = !Plugin.getInstance(element);
+			const instance = Plugin.getOrCreateInstance(element, config?.(element));
+			if (isNew) onCreate?.(instance, element);
+		});
+	}
+	if (onInit) logErrors(() => onInit(root));
+};
+/**
+* Remembers the plugin, so `init()` and `dispose()` cover it, and starts it
+* for the whole page at the `when` moment. Without a `selector` the plugin
+* only starts from its triggers, and the registration lets `dispose()` find it.
+*/
+var registerPlugin = (Plugin, options = {}) => {
+	const { when = "import", ...rest } = options;
+	const registration = {
+		Plugin,
+		selector: null,
+		filter: null,
+		config: null,
+		...rest
+	};
+	if (!registry.some((entry) => entry.Plugin === Plugin && entry.selector === registration.selector)) registry.push(registration);
+	if (!registration.selector && !registration.onInit) return;
+	const start = () => initRegistration(registration, document);
+	if (when === "load") window.addEventListener("load", start);
+	else if (when === "ready") onDOMContentLoaded(start);
+	else start();
 };
 // js/src/map.ts
 /**
@@ -624,6 +686,15 @@ var DefaultType = {
 	geojson: "(null|object|string)",
 	layerColor: "string",
 	mapOptions: "object"
+};
+var currentScript = typeof document === "undefined" ? null : document.currentScript;
+var scriptUrl = import.meta.url ?? (currentScript?.src || void 0);
+var isSameOrigin = (url) => {
+	try {
+		return new URL(url, scriptUrl ?? window.location.href).origin === window.location.origin;
+	} catch {
+		return false;
+	}
 };
 var Controls = {
 	zoom: ["zoom-in", "zoom-out"],
@@ -774,7 +845,7 @@ var MapView = class MapView extends BaseComponent {
 	*/
 	onStyle(callback) {
 		this._styleCallbacks.push(callback);
-		if (this._map?.isStyleLoaded()) callback(this._map);
+		if (this._map?.getStyle()) callback(this._map);
 	}
 	zoomIn() {
 		this._map?.zoomIn();
@@ -810,6 +881,15 @@ var MapView = class MapView extends BaseComponent {
 		this._map = null;
 		super.dispose();
 	}
+	_mergeConfigObj(config, element) {
+		const merged = super._mergeConfigObj(config, element);
+		const { library } = merged;
+		if (typeof library === "string" && library !== Default.library && config?.library === void 0 && !isSameOrigin(library)) {
+			console.warn(`Tabler map: the "library" data attribute was ignored, because "${library}" is on another origin. Pass the URL in the config object instead.`);
+			merged.library = Default.library;
+		}
+		return merged;
+	}
 	_initMap(library) {
 		const { center, zoom, controls, globe, mapOptions } = this._config;
 		const markerElements = [...this._element.querySelectorAll(SELECTOR_MARKER)];
@@ -825,7 +905,7 @@ var MapView = class MapView extends BaseComponent {
 			this._applyPalette();
 			this._addLayers();
 			if (globe) map.setProjection({ type: "globe" });
-			for (const callback of this._styleCallbacks) callback(map);
+			for (const callback of [...this._styleCallbacks]) callback(map);
 		});
 		map.on("load", () => {
 			EventHandler.trigger(this._element, EVENT_LOAD);
@@ -1020,7 +1100,7 @@ var MapView = class MapView extends BaseComponent {
 /**
 * Data API implementation
 */
-initAll(SELECTOR_DATA_TOGGLE, MapView);
+registerPlugin(MapView, { selector: SELECTOR_DATA_TOGGLE });
 EventHandler.on(document, EVENT_CLICK_DATA_API, SELECTOR_ACTION, function() {
 	const element = SelectorEngine.getElementFromSelector(this) ?? this.closest(SELECTOR_DATA_TOGGLE);
 	const view = element && MapView.getInstance(element);

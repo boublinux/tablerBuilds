@@ -1,5 +1,5 @@
 /*!
- * Tabler v1.7.1 (https://tabler.io)
+ * Tabler v1.8.5 (https://tabler.io)
  * Copyright 2018-2026 The Tabler Authors
  * Copyright 2018-2026 codecalm.net Paweł Kuna
  * Licensed under MIT (https://github.com/tabler/tabler/blob/master/LICENSE)
@@ -96,62 +96,86 @@
 
 [data-bs-theme-primary=blue],
 [data-theme-primary=blue] {
-  --tblr-primary: oklch(54.6% 0.1724 254.2deg);
+  --tblr-primary: var(--tblr-blue);
+  --tblr-primary-fg: var(--tblr-blue-fg);
+  --tblr-primary-text: var(--tblr-blue-text, var(--tblr-blue));
 }
 
 [data-bs-theme-primary=azure],
 [data-theme-primary=azure] {
-  --tblr-primary: oklch(66.26% 0.1358 246.81deg);
+  --tblr-primary: var(--tblr-azure);
+  --tblr-primary-fg: var(--tblr-azure-fg);
+  --tblr-primary-text: var(--tblr-azure-text, var(--tblr-azure));
 }
 
 [data-bs-theme-primary=indigo],
 [data-theme-primary=indigo] {
-  --tblr-primary: oklch(55.66% 0.2082 268.35deg);
+  --tblr-primary: var(--tblr-indigo);
+  --tblr-primary-fg: var(--tblr-indigo-fg);
+  --tblr-primary-text: var(--tblr-indigo-text, var(--tblr-indigo));
 }
 
 [data-bs-theme-primary=purple],
 [data-theme-primary=purple] {
-  --tblr-primary: oklch(57.83% 0.2186 319.15deg);
+  --tblr-primary: var(--tblr-purple);
+  --tblr-primary-fg: var(--tblr-purple-fg);
+  --tblr-primary-text: var(--tblr-purple-text, var(--tblr-purple));
 }
 
 [data-bs-theme-primary=pink],
 [data-theme-primary=pink] {
-  --tblr-primary: oklch(58.81% 0.201 5.25deg);
+  --tblr-primary: var(--tblr-pink);
+  --tblr-primary-fg: var(--tblr-pink-fg);
+  --tblr-primary-text: var(--tblr-pink-text, var(--tblr-pink));
 }
 
 [data-bs-theme-primary=red],
 [data-theme-primary=red] {
-  --tblr-primary: oklch(58.29% 0.1941 25.59deg);
+  --tblr-primary: var(--tblr-red);
+  --tblr-primary-fg: var(--tblr-red-fg);
+  --tblr-primary-text: var(--tblr-red-text, var(--tblr-red));
 }
 
 [data-bs-theme-primary=orange],
 [data-theme-primary=orange] {
-  --tblr-primary: oklch(68.51% 0.1954 44.57deg);
+  --tblr-primary: var(--tblr-orange);
+  --tblr-primary-fg: var(--tblr-orange-fg);
+  --tblr-primary-text: var(--tblr-orange-text, var(--tblr-orange));
 }
 
 [data-bs-theme-primary=yellow],
 [data-theme-primary=yellow] {
-  --tblr-primary: oklch(77.02% 0.1658 71.02deg);
+  --tblr-primary: var(--tblr-yellow);
+  --tblr-primary-fg: var(--tblr-yellow-fg);
+  --tblr-primary-text: var(--tblr-yellow-text, var(--tblr-yellow));
 }
 
 [data-bs-theme-primary=lime],
 [data-theme-primary=lime] {
-  --tblr-primary: oklch(70.99% 0.1897 131.53deg);
+  --tblr-primary: var(--tblr-lime);
+  --tblr-primary-fg: var(--tblr-lime-fg);
+  --tblr-primary-text: var(--tblr-lime-text, var(--tblr-lime));
 }
 
 [data-bs-theme-primary=green],
 [data-theme-primary=green] {
-  --tblr-primary: oklch(67.38% 0.1885 145.43deg);
+  --tblr-primary: var(--tblr-green);
+  --tblr-primary-fg: var(--tblr-green-fg);
+  --tblr-primary-text: var(--tblr-green-text, var(--tblr-green));
 }
 
 [data-bs-theme-primary=teal],
 [data-theme-primary=teal] {
-  --tblr-primary: oklch(64.32% 0.1338 164.7deg);
+  --tblr-primary: var(--tblr-teal);
+  --tblr-primary-fg: var(--tblr-teal-fg);
+  --tblr-primary-text: var(--tblr-teal-text, var(--tblr-teal));
 }
 
 [data-bs-theme-primary=cyan],
 [data-theme-primary=cyan] {
-  --tblr-primary: oklch(65.52% 0.1105 212.17deg);
+  --tblr-primary: var(--tblr-cyan);
+  --tblr-primary-fg: var(--tblr-cyan-fg);
+  --tblr-primary-text: var(--tblr-cyan-text, var(--tblr-cyan));
 }
 
 [data-bs-theme-radius="0"],
@@ -183,6 +207,7 @@
 [data-theme-primary=inverted] {
   --tblr-primary: var(--tblr-gray-800);
   --tblr-primary-fg: var(--tblr-light);
+  --tblr-primary-text: var(--tblr-primary);
 }
 [data-bs-theme-primary=inverted][data-bs-theme=dark],
 [data-bs-theme-primary=inverted] [data-bs-theme=dark], [data-bs-theme-primary=inverted][data-theme=dark],
@@ -193,12 +218,13 @@
 [data-theme-primary=inverted] [data-theme=dark] {
   --tblr-primary: oklch(98.51% 0 0deg);
   --tblr-primary-fg: var(--tblr-dark);
+  --tblr-primary-text: var(--tblr-primary);
 }
 
 [data-bs-theme-font=monospace],
 [data-theme-font=monospace] {
   --tblr-body-font-family: var(--tblr-font-monospace);
-  --tblr-body-font-size: 80%;
+  --tblr-body-font-size: 0.8rem;
 }
 
 [data-bs-theme-font=sans-serif],
@@ -223,7 +249,7 @@
 
 [data-bs-theme-primary=azure],
 [data-theme-primary=azure] {
-  --tblr-primary-rgb: 66, 153, 225;
+  --tblr-primary-rgb: 24, 119, 189;
 }
 
 [data-bs-theme-primary=indigo],
@@ -238,17 +264,17 @@
 
 [data-bs-theme-primary=pink],
 [data-theme-primary=pink] {
-  --tblr-primary-rgb: 214, 51, 108;
+  --tblr-primary-rgb: 211, 48, 106;
 }
 
 [data-bs-theme-primary=red],
 [data-theme-primary=red] {
-  --tblr-primary-rgb: 214, 57, 57;
+  --tblr-primary-rgb: 211, 54, 55;
 }
 
 [data-bs-theme-primary=orange],
 [data-theme-primary=orange] {
-  --tblr-primary-rgb: 247, 103, 7;
+  --tblr-primary-rgb: 193, 78, 0;
 }
 
 [data-bs-theme-primary=yellow],
@@ -258,21 +284,21 @@
 
 [data-bs-theme-primary=lime],
 [data-theme-primary=lime] {
-  --tblr-primary-rgb: 116, 184, 22;
+  --tblr-primary-rgb: 77, 127, 0;
 }
 
 [data-bs-theme-primary=green],
 [data-theme-primary=green] {
-  --tblr-primary-rgb: 47, 179, 68;
+  --tblr-primary-rgb: 0, 132, 36;
 }
 
 [data-bs-theme-primary=teal],
 [data-theme-primary=teal] {
-  --tblr-primary-rgb: 12, 166, 120;
+  --tblr-primary-rgb: 0, 130, 93;
 }
 
 [data-bs-theme-primary=cyan],
 [data-theme-primary=cyan] {
-  --tblr-primary-rgb: 23, 162, 184;
+  --tblr-primary-rgb: 1, 125, 144;
 }
 /*# sourceMappingURL=tabler-themes.rtl.css.map */

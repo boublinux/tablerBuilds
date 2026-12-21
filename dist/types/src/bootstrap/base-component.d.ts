@@ -11,7 +11,7 @@ declare class BaseComponent extends Config {
     _config: ComponentConfig;
     constructor(element: ElementSelector, config?: ComponentConfig);
     dispose(): void;
-    _queueCallback(callback: () => void, element: HTMLElement, isAnimated?: boolean): void;
+    _queueCallback(callback: () => void | Promise<void>, element: HTMLElement, isAnimated?: boolean): Promise<void>;
     _getConfig(config?: ComponentConfig): ComponentConfig;
     static getInstance(element: ElementSelector): BaseComponent | null;
     static getOrCreateInstance(element: ElementSelector, config?: ComponentConfig): BaseComponent;

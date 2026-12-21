@@ -10,11 +10,14 @@ type SwipeConfig = {
     endCallback: (() => void) | null;
     leftCallback: (() => void) | null;
     rightCallback: (() => void) | null;
+    upCallback: (() => void) | null;
+    downCallback: (() => void) | null;
 };
 declare class Swipe extends Config {
     _config: SwipeConfig & ComponentConfig;
     _element: HTMLElement;
     _deltaX: number;
+    _deltaY: number;
     _supportPointerEvents: boolean;
     constructor(element: HTMLElement, config?: ComponentConfig);
     static get Default(): ComponentConfig;

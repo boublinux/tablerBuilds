@@ -8,7 +8,7 @@ import BaseComponent from './base-component';
 import type { JQueryCollectionLike } from './types';
 declare class Alert extends BaseComponent {
     static get NAME(): string;
-    close(): void;
+    close(): Promise<void> | void;
     _destroyElement(): void;
     static jQueryInterface(this: JQueryCollectionLike, config?: unknown): unknown;
 }

@@ -12,4 +12,5 @@ declare class Button extends BaseComponent {
     toggle(): void;
     static jQueryInterface(this: JQueryCollectionLike, config?: unknown): unknown;
 }
+export declare const initPressedState: () => void;
 export default Button;

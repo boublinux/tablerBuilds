@@ -132,7 +132,8 @@ declare class VectorMap extends BaseComponent {
     _toMapPoint(clientX: number, clientY: number): Point;
     _isOnMap(event: Event): boolean;
     _onPointerDown(event: PointerEvent): void;
-    _onPointerUp(event: PointerEvent): void;
+    _onPointerUp: (event: PointerEvent) => void;
+    _removePointerEndListeners(): void;
     _drag(event: PointerEvent): void;
     _onWheel: (event: WheelEvent) => void;
     _onPointerMove(event: PointerEvent): void;

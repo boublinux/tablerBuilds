@@ -1,5 +1,5 @@
 /*!
-* Tabler v1.7.1 (https://tabler.io)
+* Tabler v1.8.5 (https://tabler.io)
 * Copyright 2018-2026 The Tabler Authors
 * Copyright 2018-2026 codecalm.net Paweł Kuna
 * Licensed under MIT (https://github.com/tabler/tabler/blob/master/LICENSE)
@@ -10,14 +10,14 @@
 	Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 	// \0rolldown/runtime.js
 	var __defProp = Object.defineProperty;
-	var __exportAll = (all, no_symbols) => {
-		let target = {};
+	var __exportAll = (all, flags) => {
+		let target = Object.setPrototypeOf({}, null);
 		for (var name in all) __defProp(target, name, {
 			get: all[name],
 			enumerable: true
 		});
-		if (!no_symbols) __defProp(target, Symbol.toStringTag, { value: "Module" });
-		return target;
+		if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+		return flags & 2 ? target : Object.preventExtensions(target);
 	};
 	// js/src/bootstrap/dom/data.ts
 	/**
@@ -133,6 +133,8 @@
 		return findShadowRoot(element.parentNode);
 	};
 	var noop = () => {};
+	var resolved = () => Promise.resolve();
+	var settle = (promises) => Promise.all(promises).then(noop);
 	/**
 	* Trick to restart an element's animation
 	*
@@ -147,13 +149,20 @@
 		return null;
 	};
 	var DOMContentLoadedCallbacks = [];
+	var runDOMContentLoadedCallback = (callback) => {
+		try {
+			callback();
+		} catch (error) {
+			console.error(error);
+		}
+	};
 	var onDOMContentLoaded = (callback) => {
 		if (document.readyState === "loading") {
 			if (!DOMContentLoadedCallbacks.length) document.addEventListener("DOMContentLoaded", () => {
-				for (const domCallback of DOMContentLoadedCallbacks) domCallback();
+				for (const domCallback of DOMContentLoadedCallbacks) runDOMContentLoadedCallback(domCallback);
 			});
 			DOMContentLoadedCallbacks.push(callback);
-		} else callback();
+		} else runDOMContentLoadedCallback(callback);
 	};
 	var defineJQueryPlugin = (plugin) => {
 		onDOMContentLoaded(() => {
@@ -226,6 +235,7 @@
 		"mouseover",
 		"mouseout",
 		"mousemove",
+		"dragstart",
 		"selectstart",
 		"selectend",
 		"keydown",
@@ -525,9 +535,18 @@
 			for (const propertyName of Object.getOwnPropertyNames(this)) this[propertyName] = null;
 		}
 		_queueCallback(callback, element, isAnimated = true) {
+			let settle;
+			const promise = new Promise((resolve) => {
+				settle = resolve;
+			});
 			executeAfterTransition(() => {
-				if (this._element) callback();
+				try {
+					settle(this._element ? callback() : void 0);
+				} finally {
+					settle();
+				}
 			}, element, isAnimated);
+			return promise;
 		}
 		_getConfig(config) {
 			config = this._mergeConfigObj(config, this._element);
@@ -644,31 +663,89 @@
 		const callable = instance[method];
 		if (typeof callable === "function") callable.call(instance);
 	};
-	var enableDismissTrigger = (component, method = "hide") => {
+	var enableDismissTrigger = (component, method = "hide", closestSelector = `.${component.NAME}`) => {
 		const clickEvent = `click.dismiss${component.EVENT_KEY}`;
 		const name = component.NAME;
 		EventHandler.on(document, clickEvent, `[data-bs-dismiss="${name}"], [data-tblr-dismiss="${name}"]`, function(event) {
 			if (["A", "AREA"].includes(this.tagName)) event.preventDefault();
 			if (isDisabled(this)) return;
-			const target = SelectorEngine.getElementFromSelector(this) || this.closest(`.${name}`);
+			const target = SelectorEngine.getElementFromSelector(this) || this.closest(closestSelector);
 			callMethod(component.getOrCreateInstance(target), method);
 		});
 	};
-	/**
-	* Creates the component for every element that matches on page load. One
-	* element with a broken config must not stop the rest of the bundle, so the
-	* error is logged and the loop goes on.
-	*/
-	var initAll = (selector, Plugin, filter = null) => {
-		for (const element of SelectorEngine.find(selector)) {
-			if (filter && !filter(element)) continue;
-			try {
-				Plugin.getOrCreateInstance(element);
-			} catch (error) {
-				console.error(error);
-			}
+	var eventAction = (onEvent, stringSelector, callback) => {
+		const selector = `${stringSelector}:not(.disabled):not(:disabled)`;
+		EventHandler.on(document, onEvent, selector, function(event) {
+			if (["A", "AREA"].includes(this.tagName)) event.preventDefault();
+			const targetSelector = SelectorEngine.getSelectorFromElement(this);
+			callback({
+				targets: targetSelector ? SelectorEngine.find(targetSelector) : [this],
+				event
+			});
+		});
+	};
+	var eventActionOnPlugin = (Plugin, onEvent, stringSelector, method, callback = null) => {
+		eventAction(`${onEvent}.${Plugin.NAME}`, stringSelector, (data) => {
+			const instances = data.targets.filter(Boolean).map((element) => Plugin.getOrCreateInstance(element));
+			if (typeof callback === "function") callback({
+				...data,
+				instances
+			});
+			for (const instance of instances) callMethod(instance, method);
+		});
+	};
+	var REGISTRY_KEY = Symbol.for("tabler.plugins");
+	var registry = globalThis[REGISTRY_KEY] ??= [];
+	var withDescendants = (root, selector = "*") => {
+		const elements = Array.from(root.querySelectorAll(selector));
+		if (root instanceof Element && root.matches(selector)) elements.unshift(root);
+		return elements;
+	};
+	var logErrors = (callback) => {
+		try {
+			callback();
+		} catch (error) {
+			console.error(error);
 		}
 	};
+	/**
+	* Starts one registration for the markup under `root`: creates the plugin on
+	* every matching element and runs `onInit`. One element with a broken config
+	* must not stop the rest, so the error is logged and the loop goes on.
+	*/
+	var initRegistration = ({ selector, Plugin, filter, config, onCreate, onInit }, root) => {
+		if (selector) for (const element of withDescendants(root, selector)) {
+			if (filter && !filter(element)) continue;
+			logErrors(() => {
+				const isNew = !Plugin.getInstance(element);
+				const instance = Plugin.getOrCreateInstance(element, config?.(element));
+				if (isNew) onCreate?.(instance, element);
+			});
+		}
+		if (onInit) logErrors(() => onInit(root));
+	};
+	/**
+	* Remembers the plugin, so `init()` and `dispose()` cover it, and starts it
+	* for the whole page at the `when` moment. Without a `selector` the plugin
+	* only starts from its triggers, and the registration lets `dispose()` find it.
+	*/
+	var registerPlugin = (Plugin, options = {}) => {
+		const { when = "import", ...rest } = options;
+		const registration = {
+			Plugin,
+			selector: null,
+			filter: null,
+			config: null,
+			...rest
+		};
+		if (!registry.some((entry) => entry.Plugin === Plugin && entry.selector === registration.selector)) registry.push(registration);
+		if (!registration.selector && !registration.onInit) return;
+		const start = () => initRegistration(registration, document);
+		if (when === "load") window.addEventListener("load", start);
+		else if (when === "ready") onDOMContentLoaded(start);
+		else start();
+	};
+	var getRegistry = () => registry;
 	// js/src/autosize.ts
 	/**
 	* --------------------------------------------------------------------------
@@ -679,11 +756,11 @@
 	/**
 	* Constants
 	*/
-	var NAME$28 = "autosize";
-	var EVENT_RESIZED = `resized${`.${`bs.${NAME$28}`}`}`;
-	var SELECTOR_DATA_TOGGLE$14 = `[data-bs-toggle="${NAME$28}"], [data-tblr-toggle="${NAME$28}"]`;
-	var Default$25 = {};
-	var DefaultType$25 = {};
+	var NAME$34 = "autosize";
+	var EVENT_RESIZED = `resized${`.${`bs.${NAME$34}`}`}`;
+	var SELECTOR_DATA_TOGGLE$20 = `[data-bs-toggle="${NAME$34}"], [data-tblr-toggle="${NAME$34}"]`;
+	var Default$30 = {};
+	var DefaultType$30 = {};
 	/**
 	* Class definition
 	*
@@ -715,18 +792,18 @@
 			this.update();
 		}
 		static get Default() {
-			return Default$25;
+			return Default$30;
 		}
 		static get DefaultType() {
-			return DefaultType$25;
+			return DefaultType$30;
 		}
 		static get NAME() {
-			return NAME$28;
+			return NAME$34;
 		}
 		update() {
 			const element = this._element;
 			if (!element.isConnected || element.getClientRects().length === 0) return;
-			const { scrollTop } = document.documentElement;
+			const scrolled = this._scrolledAncestors();
 			const style = getComputedStyle(element);
 			const extra = style.boxSizing === "border-box" ? Number.parseFloat(style.borderTopWidth) + Number.parseFloat(style.borderBottomWidth) : -(Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom));
 			const before = element.style.height;
@@ -735,8 +812,18 @@
 			const height = `${element.scrollHeight + extra}px`;
 			element.style.height = height;
 			element.style.overflowY = element.scrollHeight > element.clientHeight ? "auto" : "hidden";
-			document.documentElement.scrollTop = scrollTop;
+			for (const [ancestor, scrollTop] of scrolled) ancestor.scrollTop = scrollTop;
 			if (height !== before) EventHandler.trigger(element, EVENT_RESIZED);
+		}
+		_scrolledAncestors() {
+			const scrolled = [];
+			let node = this._element.parentElement;
+			while (node) {
+				if (node.scrollTop > 0) scrolled.push([node, node.scrollTop]);
+				node = node.parentElement;
+			}
+			scrolled.push([document.documentElement, document.documentElement.scrollTop]);
+			return scrolled;
 		}
 		dispose() {
 			this._element.removeEventListener("input", this._onInput);
@@ -749,7 +836,71 @@
 	/**
 	* Data API implementation
 	*/
-	initAll(SELECTOR_DATA_TOGGLE$14, Autosize);
+	registerPlugin(Autosize, { selector: SELECTOR_DATA_TOGGLE$20 });
+	// js/src/banner.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Tabler banner.ts
+	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$33 = "banner";
+	var EVENT_KEY$24 = `.${`bs.${NAME$33}`}`;
+	var EVENT_CLOSE$1 = `close${EVENT_KEY$24}`;
+	var EVENT_CLOSED$1 = `closed${EVENT_KEY$24}`;
+	var ATTRIBUTES_ID = ["data-bs-banner-id", "data-tblr-banner-id"];
+	var SELECTOR_REMEMBERED = ATTRIBUTES_ID.map((attribute) => `[${attribute}]`).join();
+	var STORAGE_KEY = "tabler-banner";
+	var ID_PATTERN = /^[a-z0-9-]{1,32}$/;
+	var readClosed = () => {
+		try {
+			return (localStorage.getItem(STORAGE_KEY) ?? "").split(" ").filter(Boolean);
+		} catch {
+			return [];
+		}
+	};
+	var getId = (element) => ATTRIBUTES_ID.map((attribute) => element.getAttribute(attribute)).find(Boolean) ?? "";
+	var writeClosed = (ids) => {
+		try {
+			if (ids.length) localStorage.setItem(STORAGE_KEY, ids.join(" "));
+			else localStorage.removeItem(STORAGE_KEY);
+		} catch {}
+	};
+	/**
+	* Class definition
+	*/
+	var Banner = class extends BaseComponent {
+		static get NAME() {
+			return NAME$33;
+		}
+		close() {
+			if (EventHandler.trigger(this._element, EVENT_CLOSE$1)?.defaultPrevented) return;
+			const id = getId(this._element);
+			if (ID_PATTERN.test(id)) writeClosed([.../* @__PURE__ */ new Set([...readClosed(), id])]);
+			const next = this._element.contains(document.activeElement) ? SelectorEngine.focusableChildren(document.body).find((element) => !this._element.contains(element) && this._element.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING) : null;
+			this._element.remove();
+			next?.focus();
+			EventHandler.trigger(this._element, EVENT_CLOSED$1);
+			this.dispose();
+		}
+		static isClosed(id) {
+			return readClosed().includes(id);
+		}
+		static reset(id) {
+			writeClosed(id ? readClosed().filter((closedId) => closedId !== id) : []);
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	enableDismissTrigger(Banner, "close");
+	registerPlugin(Banner, { onInit: (root) => {
+		const closedBanners = readClosed();
+		for (const element of withDescendants(root, SELECTOR_REMEMBERED)) if (closedBanners.includes(getId(element))) element.remove();
+	} });
 	// js/src/clipboard.ts
 	/**
 	* --------------------------------------------------------------------------
@@ -760,22 +911,22 @@
 	/**
 	* Constants
 	*/
-	var NAME$27 = "clipboard";
-	var EVENT_KEY$19 = `.${`bs.${NAME$27}`}`;
-	var EVENT_COPIED = `copied${EVENT_KEY$19}`;
-	var EVENT_ERROR = `error${EVENT_KEY$19}`;
+	var NAME$32 = "clipboard";
+	var EVENT_KEY$23 = `.${`bs.${NAME$32}`}`;
+	var EVENT_COPIED = `copied${EVENT_KEY$23}`;
+	var EVENT_ERROR = `error${EVENT_KEY$23}`;
 	var CLASS_NAME_COPIED = "copied";
-	var SELECTOR_DATA_TOGGLE$13 = `[data-bs-toggle="${NAME$27}"], [data-tblr-toggle="${NAME$27}"]`;
-	var SELECTOR_LABEL = `.${NAME$27}-label`;
-	var SELECTOR_FEEDBACK = `.${NAME$27}-feedback`;
+	var SELECTOR_DATA_TOGGLE$19 = `[data-bs-toggle="${NAME$32}"], [data-tblr-toggle="${NAME$32}"]`;
+	var SELECTOR_LABEL = `.${NAME$32}-label`;
+	var SELECTOR_FEEDBACK = `.${NAME$32}-feedback`;
 	var ATTRIBUTE_TEXT = "data-bs-text";
 	var ATTRIBUTE_TEXT_ALIAS = "data-tblr-text";
-	var Default$24 = {
+	var Default$29 = {
 		target: null,
 		text: null,
 		delay: 2e3
 	};
-	var DefaultType$24 = {
+	var DefaultType$29 = {
 		target: "(string|null)",
 		text: "(string|number|null)",
 		delay: "number"
@@ -811,19 +962,19 @@
 				toggleHidden(feedback, true);
 				if (!feedback.hasAttribute("role")) feedback.setAttribute("role", "status");
 			}
-			EventHandler.on(this._element, `click${EVENT_KEY$19}`, (event) => {
+			EventHandler.on(this._element, `click${EVENT_KEY$23}`, (event) => {
 				event.preventDefault();
 				this.copy();
 			});
 		}
 		static get Default() {
-			return Default$24;
+			return Default$29;
 		}
 		static get DefaultType() {
-			return DefaultType$24;
+			return DefaultType$29;
 		}
 		static get NAME() {
-			return NAME$27;
+			return NAME$32;
 		}
 		get text() {
 			const { text, target } = this._config;
@@ -842,9 +993,10 @@
 			try {
 				await navigator.clipboard.writeText(text);
 			} catch {
-				EventHandler.trigger(this._element, EVENT_ERROR);
+				if (this._element) EventHandler.trigger(this._element, EVENT_ERROR);
 				return;
 			}
+			if (!this._element) return;
 			this._showCopied();
 			EventHandler.trigger(this._element, EVENT_COPIED);
 		}
@@ -879,1070 +1031,7 @@
 	/**
 	* Data API implementation
 	*/
-	initAll(SELECTOR_DATA_TOGGLE$13, Clipboard);
-	// js/src/util/prefers-reduced-motion.ts
-	var prefersReducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-	// js/src/confetti.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Tabler confetti.ts
-	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	/**
-	* Constants
-	*/
-	var NAME$26 = "confetti";
-	var EVENT_KEY$18 = `.${`bs.${NAME$26}`}`;
-	var EVENT_START$1 = `start${EVENT_KEY$18}`;
-	var EVENT_END = `end${EVENT_KEY$18}`;
-	var EVENT_CLICK_DATA_API$8 = `click${EVENT_KEY$18}.data-api`;
-	var CLASS_NAME_CANVAS = `${NAME$26}-canvas`;
-	var SELECTOR_DATA_TOGGLE$12 = `[data-bs-toggle="${NAME$26}"], [data-tblr-toggle="${NAME$26}"]`;
-	var PALETTE = [
-		["blue", "#066fd1"],
-		["azure", "#4299e1"],
-		["indigo", "#4263eb"],
-		["purple", "#ae3ec9"],
-		["pink", "#d6336c"],
-		["red", "#d63939"],
-		["orange", "#f76707"],
-		["yellow", "#f59f00"],
-		["lime", "#74b816"],
-		["green", "#2fb344"],
-		["teal", "#0ca678"],
-		["cyan", "#17a2b8"]
-	];
-	var REFERENCE_HEIGHT = 800;
-	var FRAME_MS = 1e3 / 60;
-	var MAX_DPR = 2;
-	var Default$23 = {
-		count: 220,
-		duration: 3500,
-		decay: 3.5,
-		fade: .15,
-		speed: 1,
-		colors: null
-	};
-	var DefaultType$23 = {
-		count: "number",
-		duration: "number",
-		decay: "number",
-		fade: "number",
-		speed: "number",
-		colors: "(array|string|null)"
-	};
-	/**
-	* Stage
-	*
-	* One fixed canvas shared by every burst on the page. It is created on the
-	* first burst and removed once the last piece has landed, so an idle page
-	* carries no extra element and no running animation frame.
-	*/
-	var stage = {
-		canvas: null,
-		context: null,
-		particles: [],
-		emitters: [],
-		frame: 0,
-		lastTick: 0,
-		add(emitter) {
-			this._mount();
-			if (!this.context) return false;
-			this.emitters.push(emitter);
-			if (!this.frame) {
-				this.lastTick = performance.now();
-				this.frame = requestAnimationFrame((now) => this._tick(now));
-			}
-			return true;
-		},
-		_mount() {
-			if (this.canvas) return;
-			const canvas = document.createElement("canvas");
-			canvas.className = CLASS_NAME_CANVAS;
-			canvas.setAttribute("aria-hidden", "true");
-			Object.assign(canvas.style, {
-				position: "fixed",
-				inset: "0",
-				width: "100%",
-				height: "100%",
-				zIndex: "9999",
-				pointerEvents: "none",
-				display: "block"
-			});
-			const context = canvas.getContext("2d");
-			if (!context) return;
-			document.body.append(canvas);
-			this.canvas = canvas;
-			this.context = context;
-			this._resize();
-			window.addEventListener("resize", this._onResize);
-		},
-		_unmount() {
-			cancelAnimationFrame(this.frame);
-			this.frame = 0;
-			window.removeEventListener("resize", this._onResize);
-			this.canvas?.remove();
-			this.canvas = null;
-			this.context = null;
-			this.particles = [];
-			this.emitters = [];
-		},
-		_onResize: () => {
-			stage._resize();
-		},
-		_resize() {
-			if (!this.canvas || !this.context) return;
-			const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-			this.canvas.width = document.documentElement.clientWidth * dpr;
-			this.canvas.height = window.innerHeight * dpr;
-			this.context.setTransform(dpr, 0, 0, dpr, 0, 0);
-		},
-		_spawn(emitter) {
-			const { colors, config } = emitter;
-			const speed = window.innerHeight / REFERENCE_HEIGHT * config.speed;
-			return {
-				emitter,
-				x: Math.random() * window.innerWidth,
-				y: -20 - Math.random() * 30,
-				w: 6 + Math.random() * 3.6,
-				h: 10 + Math.random() * 4.4,
-				color: colors[Math.floor(Math.random() * colors.length)] ?? "#000",
-				vx: (Math.random() - .5) * 1.2,
-				vy: (1.5 + Math.random() * 2.1) * speed,
-				speed,
-				angle: Math.random() * Math.PI * 2,
-				spin: (Math.random() - .5) * .25,
-				flip: Math.random() * Math.PI * 2,
-				flipSpeed: .12 + Math.random() * .15,
-				sway: Math.random() * Math.PI * 2,
-				alpha: 1
-			};
-		},
-		_pour(emitter, now) {
-			const { count, duration, decay } = emitter.config;
-			const elapsed = now - emitter.startedAt;
-			if (emitter.stopped || elapsed >= duration) return;
-			const t = elapsed / duration;
-			const target = Math.round(count * (1 - Math.exp(-decay * t)) / (1 - Math.exp(-decay)));
-			while (emitter.emitted < target) {
-				this.particles.push(this._spawn(emitter));
-				emitter.emitted++;
-			}
-		},
-		_tick(now) {
-			const context = this.context;
-			if (!context) return;
-			const step = Math.min((now - this.lastTick) / FRAME_MS, 3);
-			this.lastTick = now;
-			const width = window.innerWidth;
-			const height = window.innerHeight;
-			context.clearRect(0, 0, width, height);
-			for (const emitter of this.emitters) this._pour(emitter, now);
-			for (let i = this.particles.length - 1; i >= 0; i--) {
-				const p = this.particles[i];
-				const fadeFrom = height * (1 - p.emitter.config.fade);
-				p.sway += .05 * step;
-				p.vy = Math.min(p.vy + .025 * p.speed * step, 4.2 * p.speed);
-				p.x += (p.vx + Math.sin(p.sway) * .7) * step;
-				p.y += p.vy * step;
-				p.angle += p.spin * step;
-				p.flip += p.flipSpeed * step;
-				if (p.y > fadeFrom) p.alpha = Math.max(0, 1 - (p.y - fadeFrom) / (height - fadeFrom));
-				if (p.alpha === 0) {
-					this.particles.splice(i, 1);
-					continue;
-				}
-				context.save();
-				context.globalAlpha = p.alpha;
-				context.translate(p.x, p.y);
-				context.rotate(p.angle);
-				context.scale(1, Math.cos(p.flip));
-				context.fillStyle = p.color;
-				context.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
-				context.restore();
-			}
-			this._settle(now);
-			if (this.emitters.length === 0) {
-				this._unmount();
-				return;
-			}
-			this.frame = requestAnimationFrame((next) => this._tick(next));
-		},
-		_settle(now) {
-			for (let i = this.emitters.length - 1; i >= 0; i--) {
-				const emitter = this.emitters[i];
-				const pouring = !emitter.stopped && now - emitter.startedAt < emitter.config.duration;
-				const airborne = this.particles.some((p) => p.emitter === emitter);
-				if (pouring || airborne) continue;
-				this.emitters.splice(i, 1);
-				emitter.done = true;
-				if (!emitter.detached) EventHandler.trigger(emitter.element, EVENT_END);
-			}
-		}
-	};
-	/**
-	* Class definition
-	*
-	* Pours a short shower of confetti over the page, like a bucket emptied from
-	* the top edge: dense at first, then thinning out. Nothing is drawn when the
-	* user prefers reduced motion, but the events still fire.
-	*/
-	var Confetti = class extends BaseComponent {
-		constructor(element, config) {
-			super(element, config);
-			this._emitter = null;
-		}
-		static get Default() {
-			return Default$23;
-		}
-		static get DefaultType() {
-			return DefaultType$23;
-		}
-		static get NAME() {
-			return NAME$26;
-		}
-		burst() {
-			if (EventHandler.trigger(this._element, EVENT_START$1)?.defaultPrevented) return;
-			this.stop();
-			if (prefersReducedMotion()) {
-				EventHandler.trigger(this._element, EVENT_END);
-				return;
-			}
-			this._emitter = {
-				element: this._element,
-				config: this._config,
-				colors: this._colors(),
-				startedAt: performance.now(),
-				emitted: 0,
-				stopped: false,
-				done: false,
-				detached: false
-			};
-			if (!stage.add(this._emitter)) {
-				this._emitter = null;
-				EventHandler.trigger(this._element, EVENT_END);
-			}
-		}
-		stop() {
-			if (this._emitter && !this._emitter.done) this._emitter.stopped = true;
-			this._emitter = null;
-		}
-		dispose() {
-			if (this._emitter) this._emitter.detached = true;
-			this.stop();
-			super.dispose();
-		}
-		_configAfterMerge(config) {
-			if (typeof config.colors === "string") config.colors = config.colors.split(",").map((color) => color.trim()).filter(Boolean);
-			return config;
-		}
-		_colors() {
-			const { colors } = this._config;
-			if (colors && colors.length > 0) return colors;
-			const style = getComputedStyle(document.documentElement);
-			return PALETTE.map(([name, fallback]) => style.getPropertyValue(`--tblr-${name}`).trim() || fallback);
-		}
-	};
-	/**
-	* Data API implementation
-	*
-	* A trigger bursts on its `data-bs-target` when it has one, otherwise on
-	* itself, so the events fire where the page can listen for them.
-	*/
-	EventHandler.on(document, EVENT_CLICK_DATA_API$8, SELECTOR_DATA_TOGGLE$12, function(event) {
-		if (["A", "AREA"].includes(this.tagName)) event.preventDefault();
-		if (isDisabled(this)) return;
-		const target = SelectorEngine.getElementFromSelector(this) || this;
-		const config = Manipulator.getDataAttributes(this);
-		const instance = Confetti.getOrCreateInstance(target, config);
-		if (target !== this) instance._config = instance._getConfig(config);
-		instance.burst();
-	});
-	// js/src/countup.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Tabler countup.ts
-	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	/**
-	* Constants
-	*/
-	var NAME$25 = "countup";
-	var EVENT_KEY$17 = `.${`bs.${NAME$25}`}`;
-	var DATA_ATTRIBUTE$1 = `data-${NAME$25}`;
-	var EVENT_START = `start${EVENT_KEY$17}`;
-	var EVENT_COMPLETE$1 = `complete${EVENT_KEY$17}`;
-	var DATA_ATTRIBUTE_ALIAS = `data-tblr-${NAME$25}`;
-	var SELECTOR_DATA_COUNTUP = `[${DATA_ATTRIBUTE$1}], [${DATA_ATTRIBUTE_ALIAS}]`;
-	var Default$22 = {
-		autoAnimate: true,
-		startVal: 0,
-		duration: 2,
-		decimalPlaces: 0,
-		useEasing: true,
-		useGrouping: true,
-		separator: ",",
-		decimal: ".",
-		prefix: "",
-		suffix: "",
-		format: "number",
-		formatter: null
-	};
-	var DefaultType$22 = {
-		autoAnimate: "boolean",
-		startVal: "number",
-		duration: "number",
-		decimalPlaces: "number",
-		useEasing: "boolean",
-		useGrouping: "boolean",
-		separator: "string",
-		decimal: "string",
-		prefix: "string",
-		suffix: "string",
-		format: "string",
-		formatter: "(function|null)"
-	};
-	/**
-	* Helpers
-	*/
-	var coerceOptions = (options) => {
-		const result = { ...options };
-		for (const [key, value] of Object.entries(options)) {
-			const expected = DefaultType$22[key];
-			if (typeof value === "string" && expected === "number" && value.trim() !== "" && !Number.isNaN(Number(value))) result[key] = Number(value);
-			else if (typeof value === "string" && expected === "boolean" && (value === "true" || value === "false")) result[key] = value === "true";
-			else if (typeof value === "number" && expected === "string") result[key] = String(value);
-		}
-		return result;
-	};
-	var parseValue = (input, format) => {
-		if (typeof input === "number") return input;
-		if (format === "time") {
-			const match = /^\D{0,32}(\d{1,4}):(\d{1,2})/.exec(input);
-			return match ? Number(match[1]) * 60 + Number(match[2]) : NaN;
-		}
-		return Number.parseFloat(input.replace(/[^0-9.-]/g, ""));
-	};
-	var easeOut$1 = (t) => t >= 1 ? 1 : (1 - 2 ** (-10 * t)) * 1024 / 1023;
-	/**
-	* Class definition
-	*
-	* Animates the number written inside the element from `startVal` to it,
-	* formatted with grouping, decimals, a prefix and a suffix. Options come from
-	* the `data-countup` attribute as JSON, or from the config object.
-	*/
-	var CountUp = class extends BaseComponent {
-		constructor(element, config) {
-			super(element, config);
-			this._endVal = 0;
-			this._value = 0;
-			this._frame = 0;
-			this._observer = null;
-			this._from = 0;
-			this._elapsed = 0;
-			this._running = false;
-			this._paused = false;
-			this._started = false;
-			if (!this._element) return;
-			const value = parseValue(this._element.textContent ?? "", this._config.format);
-			if (Number.isNaN(value)) return;
-			this._endVal = value;
-			this._value = this._config.startVal;
-			this._print(this._value);
-			if (!this._config.autoAnimate) {
-				this.start();
-				return;
-			}
-			if (typeof IntersectionObserver === "undefined") {
-				this.start();
-				return;
-			}
-			this._observer = new IntersectionObserver((entries) => this._observerCallback(entries));
-			this._observer.observe(this._element);
-		}
-		static get Default() {
-			return Default$22;
-		}
-		static get DefaultType() {
-			return DefaultType$22;
-		}
-		static get NAME() {
-			return NAME$25;
-		}
-		start() {
-			this._animate(this._value, this._endVal);
-		}
-		reset() {
-			this._stop();
-			this._started = false;
-			this._value = this._config.startVal;
-			this._print(this._value);
-		}
-		update(value) {
-			const parsed = parseValue(value, this._config.format);
-			if (Number.isNaN(parsed)) return;
-			this._endVal = parsed;
-			this._animate(this._value, this._endVal);
-		}
-		pauseResume() {
-			if (this._paused) {
-				this._paused = false;
-				this._run();
-			} else if (this._running) {
-				this._paused = true;
-				cancelAnimationFrame(this._frame);
-			}
-		}
-		dispose() {
-			this._stop();
-			this._observer?.disconnect();
-			super.dispose();
-		}
-		_mergeConfigObj(config, element) {
-			let dataOptions = {};
-			const raw = element?.getAttribute(DATA_ATTRIBUTE$1) ?? element?.getAttribute(DATA_ATTRIBUTE_ALIAS);
-			if (raw) try {
-				const parsed = JSON.parse(raw);
-				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) dataOptions = parsed;
-			} catch {}
-			return super._mergeConfigObj({
-				...coerceOptions(dataOptions),
-				...config
-			}, element);
-		}
-		_observerCallback(entries) {
-			if (entries.some((entry) => entry.isIntersecting)) {
-				this._observer?.disconnect();
-				this._observer = null;
-				if (!this._started) this.start();
-			}
-		}
-		_animate(from, to) {
-			this._stop();
-			this._started = true;
-			if (from === to || this._config.duration <= 0 || prefersReducedMotion()) {
-				this._finish(to);
-				return;
-			}
-			this._from = from;
-			this._elapsed = 0;
-			this._running = true;
-			EventHandler.trigger(this._element, EVENT_START);
-			this._run();
-		}
-		_run() {
-			const duration = this._config.duration * 1e3;
-			let last = performance.now();
-			const step = (now) => {
-				this._elapsed += now - last;
-				last = now;
-				const t = Math.min(1, this._elapsed / duration);
-				const progress = this._config.useEasing ? easeOut$1(t) : t;
-				this._value = this._from + (this._endVal - this._from) * progress;
-				this._print(this._value);
-				if (t < 1) this._frame = requestAnimationFrame(step);
-				else this._finish(this._endVal);
-			};
-			this._frame = requestAnimationFrame(step);
-		}
-		_finish(value) {
-			this._running = false;
-			this._paused = false;
-			this._value = value;
-			this._print(value);
-			EventHandler.trigger(this._element, EVENT_COMPLETE$1);
-		}
-		_stop() {
-			cancelAnimationFrame(this._frame);
-			this._running = false;
-			this._paused = false;
-		}
-		_print(value) {
-			this._element.textContent = this._format(value);
-		}
-		_format(value) {
-			const { decimalPlaces, useGrouping, separator, decimal, prefix, suffix, format, formatter } = this._config;
-			if (formatter) return formatter(value);
-			if (format === "time") {
-				const rounded = Math.sign(value) * Math.round(Math.abs(value));
-				const minutes = Math.abs(rounded);
-				return `${rounded < 0 ? "-" : ""}${prefix}${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}${suffix}`;
-			}
-			const fixed = value.toFixed(decimalPlaces);
-			const [integer, fraction] = fixed.replace("-", "").split(".");
-			const grouped = useGrouping ? integer.replace(/\B(?=(\d{3})+(?!\d))/g, separator) : integer;
-			return `${Number(fixed) < 0 ? "-" : ""}${prefix}${grouped}${fraction ? decimal + fraction : ""}${suffix}`;
-		}
-	};
-	/**
-	* Data API implementation
-	*/
-	initAll(SELECTOR_DATA_COUNTUP, CountUp);
-	// js/src/datepicker.ts
-	/**
-	* Constants
-	*/
-	var NAME$24 = "datepicker";
-	var EVENT_KEY$16 = `.${`bs.${NAME$24}`}`;
-	var DATA_API_KEY$7 = ".data-api";
-	var EVENT_CHANGE$3 = `change${EVENT_KEY$16}`;
-	var EVENT_SHOW$7 = `show${EVENT_KEY$16}`;
-	var EVENT_SHOWN$7 = `shown${EVENT_KEY$16}`;
-	var EVENT_HIDE$7 = `hide${EVENT_KEY$16}`;
-	var EVENT_HIDDEN$7 = `hidden${EVENT_KEY$16}`;
-	var EVENT_FOCUSIN$3 = `focusin${EVENT_KEY$16}`;
-	var EVENT_CLICK_DATA_API$7 = `click${EVENT_KEY$16}${DATA_API_KEY$7}`;
-	var EVENT_FOCUSIN_DATA_API = `focusin${EVENT_KEY$16}${DATA_API_KEY$7}`;
-	var SELECTOR_DATA_TOGGLE$11 = "[data-bs-toggle=\"datepicker\"], [data-tblr-toggle=\"datepicker\"]";
-	var SELECTOR_DISPLAY = "[data-bs-datepicker-display], [data-tblr-datepicker-display]";
-	var SELECTOR_INPUT_WRAPPER = ".input-icon, .input-group";
-	var SELECTOR_BOUND_INPUT = "input[type=\"hidden\"], input[name]";
-	var HIDE_DELAY = 100;
-	var DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
-	var FORMAT_TOKENS = /YYYY|MM|M|DD|D/g;
-	var ISO_FORMAT = "YYYY-MM-DD";
-	var EXTENSION_NAMES = [
-		"annotations",
-		"months",
-		"motion",
-		"time",
-		"weeks"
-	];
-	var writtenSelections = /* @__PURE__ */ new WeakMap();
-	var Default$21 = {
-		boundInput: null,
-		datepickerTheme: null,
-		dateMin: null,
-		dateMax: null,
-		dateFormat: null,
-		displayElement: null,
-		displayMonthsCount: 1,
-		firstWeekday: 1,
-		inline: false,
-		locale: "default",
-		positionElement: null,
-		selectedDates: [],
-		selectionMode: "single",
-		placement: "left",
-		weekNumbers: false,
-		vcpOptions: {}
-	};
-	var DefaultType$21 = {
-		boundInput: "(null|string|element)",
-		datepickerTheme: "(null|string)",
-		dateMin: "(null|string|number|object|date)",
-		dateMax: "(null|string|number|object|date)",
-		dateFormat: "(null|string|object|function)",
-		displayElement: "(null|string|element|boolean)",
-		displayMonthsCount: "number",
-		firstWeekday: "number",
-		inline: "boolean",
-		locale: "string",
-		positionElement: "(null|string|element)",
-		selectedDates: "array",
-		selectionMode: "string",
-		placement: "string",
-		weekNumbers: "boolean",
-		vcpOptions: "object"
-	};
-	var validDates = (dates) => dates.filter((date) => typeof date === "string" && DATE_PATTERN.test(date));
-	var pad = (value, length = 2) => String(value).padStart(length, "0");
-	var formatPattern = (date, pattern) => {
-		const parts = {
-			YYYY: pad(date.getFullYear(), 4),
-			MM: pad(date.getMonth() + 1),
-			M: String(date.getMonth() + 1),
-			DD: pad(date.getDate()),
-			D: String(date.getDate())
-		};
-		return pattern.replace(FORMAT_TOKENS, (token) => parts[token]);
-	};
-	var parsePattern = (value, pattern) => {
-		const order = [];
-		const source = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(FORMAT_TOKENS, (token) => {
-			order.push(token[0]);
-			return token === "YYYY" ? "(\\d{4})" : token.length === 2 ? "(\\d{2})" : "(\\d{1,2})";
-		});
-		const match = new RegExp(`^${source}$`).exec(value);
-		if (!match) return null;
-		const parts = {
-			Y: 0,
-			M: 1,
-			D: 1
-		};
-		order.forEach((key, index) => {
-			parts[key] = Number(match[index + 1]);
-		});
-		const { Y: year = 0, M: month = 1, D: day = 1 } = parts;
-		const date = new Date(year, month - 1, day);
-		return date.getMonth() === month - 1 && date.getDate() === day ? `${pad(year, 4)}-${pad(month)}-${pad(day)}` : null;
-	};
-	var afterPluginTimers = (callback) => {
-		setTimeout(() => setTimeout(callback));
-	};
-	/**
-	* Class definition
-	*
-	* Wraps Vanilla Calendar Pro (https://vanilla-calendar.pro), loaded separately
-	* as `window.VanillaCalendarPro`. Without the plugin the component is inert.
-	* Same options, methods and events as Bootstrap 6's Datepicker, so markup
-	* written for one works with the other.
-	*/
-	var Datepicker = class extends BaseComponent {
-		constructor(element, config) {
-			super(element, config);
-			this._calendar = null;
-			this._isShown = false;
-			this._isShowing = false;
-			this._isHiding = false;
-			this._isSilent = false;
-			this._skipPluginShow = false;
-			this._resolveShown = null;
-			this._hideTimeout = 0;
-			this._isInput = false;
-			this._isInline = false;
-			this._boundInput = null;
-			this._boundInputInside = false;
-			this._positionElement = null;
-			this._displayElement = null;
-			this._themeObserver = null;
-			this._onFocusIn = null;
-			this._onResize = () => this._alignToPositionElement();
-			this._selectedDates = [];
-			if (!this._element || !window.VanillaCalendarPro) return;
-			this._initCalendar();
-		}
-		static get Default() {
-			return Default$21;
-		}
-		static get DefaultType() {
-			return DefaultType$21;
-		}
-		static get NAME() {
-			return NAME$24;
-		}
-		/** The Vanilla Calendar Pro instance, for options the component does not expose. */
-		get calendar() {
-			return this._calendar;
-		}
-		toggle() {
-			if (this._config.inline) return Promise.resolve();
-			return this._isShown ? this.hide() : this.show();
-		}
-		async show() {
-			if (this._config.inline) return;
-			if (!this._calendar || isDisabled(this._element) || this._isShown || this._isShowing) return;
-			if (EventHandler.trigger(this._element, EVENT_SHOW$7)?.defaultPrevented) return;
-			this._isShowing = true;
-			this._skipPluginShow = false;
-			try {
-				this._calendar.show();
-				if (!this._isShown) await new Promise((resolve) => {
-					this._resolveShown = resolve;
-					afterPluginTimers(resolve);
-				});
-			} finally {
-				this._resolveShown = null;
-				this._isShowing = false;
-			}
-		}
-		async hide() {
-			if (this._config.inline) return;
-			if (!this._calendar || !this._isShown) return;
-			if (EventHandler.trigger(this._element, EVENT_HIDE$7)?.defaultPrevented) return;
-			this._skipPluginShow = true;
-			afterPluginTimers(() => {
-				this._skipPluginShow = false;
-			});
-			this._isHiding = true;
-			try {
-				this._calendar.hide();
-			} finally {
-				this._isHiding = false;
-			}
-		}
-		dispose() {
-			window.clearTimeout(this._hideTimeout);
-			this._themeObserver?.disconnect();
-			window.removeEventListener("resize", this._onResize);
-			if (this._onFocusIn) EventHandler.off(document, EVENT_FOCUSIN$3, this._onFocusIn);
-			if (this._calendar) {
-				this._calendar.destroy();
-				const clone = this._calendar.context.mainElement;
-				if (clone && clone !== this._element && clone.isConnected) {
-					if (this._isInput) clone.replaceWith(this._element);
-					else if (this._boundInput && this._boundInputInside) {
-						const copy = SelectorEngine.findOne(SELECTOR_BOUND_INPUT, clone);
-						if (copy) copy.replaceWith(this._boundInput);
-						else clone.append(this._boundInput);
-					}
-				}
-			}
-			super.dispose();
-		}
-		getSelectedDates() {
-			const dates = this._calendar?.context?.selectedDates;
-			return dates && dates.length > 0 ? validDates(dates) : [...this._selectedDates];
-		}
-		setSelectedDates(dates) {
-			this._select(dates.map((date) => this._toIsoDate(date)));
-			this._writeSelection(this._selectedDates);
-		}
-		_initCalendar() {
-			this._isInput = this._element.tagName === "INPUT";
-			this._isInline = this._config.inline;
-			this._boundInput = this._resolveBoundInput();
-			this._boundInputInside = Boolean(this._boundInput && this._element.contains(this._boundInput));
-			this._positionElement = this._resolvePositionElement();
-			this._displayElement = this._resolveDisplayElement();
-			this._selectedDates = [...this._config.selectedDates];
-			this._calendar = new window.VanillaCalendarPro.Calendar(this._element, this._buildCalendarOptions());
-			this._calendar.init();
-			if (this._boundInput && !this._boundInput.isConnected) this._element.after(this._boundInput);
-			this._setupThemeObserver();
-			this._setupDismissOnFocus();
-			if (this._isInput && this._element.value) this._parseInputValue();
-			const boundDates = this._boundInput?.value.split(",").filter((date) => DATE_PATTERN.test(date));
-			if (this._selectedDates.length === 0 && boundDates?.length) this._select(boundDates);
-			this._updateDisplayWithSelectedDates();
-		}
-		_updateDisplayWithSelectedDates() {
-			if (this._selectedDates.length === 0) return;
-			this._writeSelection(this._selectedDates);
-		}
-		_writeSelection(selectedDates) {
-			const formattedDate = this._formatDateForInput(selectedDates);
-			if (this._isInput) {
-				this._element.value = formattedDate;
-				writtenSelections.set(this._element, {
-					text: formattedDate,
-					dates: [...selectedDates]
-				});
-			}
-			if (this._boundInput) this._boundInput.value = selectedDates.join(",");
-			if (this._displayElement) this._displayElement.textContent = formattedDate;
-		}
-		_resolveBoundInput() {
-			const { boundInput } = this._config;
-			if (boundInput) return getElement(boundInput);
-			return this._isInline && !this._isInput ? SelectorEngine.findOne(SELECTOR_BOUND_INPUT, this._element) : null;
-		}
-		_resolvePositionElement() {
-			let { positionElement } = this._config;
-			if (typeof positionElement === "string") positionElement = getElement(positionElement);
-			if (!positionElement && this._isInput && !this._isInline) positionElement = this._element.closest(SELECTOR_INPUT_WRAPPER);
-			return positionElement || this._element;
-		}
-		_resolveDisplayElement() {
-			const { displayElement } = this._config;
-			if (typeof displayElement === "string") return getElement(displayElement);
-			if (displayElement === true || displayElement === null && !this._isInput && !this._isInline) return SelectorEngine.findOne(SELECTOR_DISPLAY, this._element) || this._element;
-			return displayElement;
-		}
-		_alignToPositionElement() {
-			const mainElement = this._calendar?.context?.mainElement;
-			if (!mainElement || this._isInline || !this._positionElement || this._positionElement === this._element) return;
-			const anchor = this._positionElement.getBoundingClientRect();
-			const popup = mainElement.getBoundingClientRect();
-			let { placement } = this._config;
-			if (placement === "auto") placement = anchor.left + popup.width > document.documentElement.clientWidth ? "right" : "left";
-			const left = placement === "right" ? anchor.right - popup.width : placement === "center" ? anchor.left + (anchor.width - popup.width) / 2 : anchor.left;
-			mainElement.style.left = `${left + window.scrollX}px`;
-		}
-		_getThemeAncestor() {
-			return this._element.closest("[data-bs-theme]");
-		}
-		_getEffectiveTheme() {
-			const { datepickerTheme } = this._config;
-			if (datepickerTheme) return datepickerTheme;
-			return this._getThemeAncestor()?.getAttribute("data-bs-theme") || null;
-		}
-		_syncThemeAttribute(element) {
-			if (!element) return;
-			const theme = this._getEffectiveTheme();
-			if (theme) element.setAttribute("data-bs-theme", theme);
-			else element.removeAttribute("data-bs-theme");
-		}
-		_setupThemeObserver() {
-			const ancestor = this._getThemeAncestor();
-			if (!ancestor || this._config.datepickerTheme) return;
-			this._themeObserver = new MutationObserver(() => {
-				this._syncThemeAttribute(this._calendar?.context?.mainElement);
-			});
-			this._themeObserver.observe(ancestor, {
-				attributes: true,
-				attributeFilter: ["data-bs-theme"]
-			});
-		}
-		_setupDismissOnFocus() {
-			if (this._isInline) return;
-			this._onFocusIn = (event) => {
-				if (!this._isShown) return;
-				const { target } = event;
-				const mainElement = this._calendar?.context?.mainElement;
-				if (target instanceof Node && (this._element.contains(target) || mainElement?.contains(target))) return;
-				this.hide();
-			};
-			EventHandler.on(document, EVENT_FOCUSIN$3, this._onFocusIn);
-		}
-		_silently(callback) {
-			this._isSilent = true;
-			callback();
-			this._isSilent = false;
-		}
-		_handlePluginShow() {
-			const calendar = this._calendar;
-			if (!calendar) return;
-			if (!this._isSilent && !this._isShown) {
-				if (this._skipPluginShow || !this._isShowing && EventHandler.trigger(this._element, EVENT_SHOW$7)?.defaultPrevented) {
-					this._silently(() => calendar.hide());
-					return;
-				}
-			}
-			const wasShown = this._isShown;
-			this._isShown = true;
-			this._syncThemeAttribute(calendar.context.mainElement);
-			this._alignToPositionElement();
-			window.removeEventListener("resize", this._onResize);
-			window.addEventListener("resize", this._onResize);
-			if (!wasShown) EventHandler.trigger(this._element, EVENT_SHOWN$7);
-			this._resolveShown?.();
-		}
-		_handlePluginHide() {
-			const calendar = this._calendar;
-			if (!calendar || this._isSilent || !this._isShown) return;
-			if (!this._isHiding && EventHandler.trigger(this._element, EVENT_HIDE$7)?.defaultPrevented) {
-				this._silently(() => calendar.show());
-				return;
-			}
-			this._isShown = false;
-			window.removeEventListener("resize", this._onResize);
-			EventHandler.trigger(this._element, EVENT_HIDDEN$7);
-		}
-		/** @internal */
-		_calendarExtensions(own = []) {
-			const library = window.VanillaCalendarPro;
-			const extensions = [...own];
-			for (const name of EXTENSION_NAMES) {
-				const extension = library?.[name];
-				if (extension && typeof extension === "object" && !extensions.includes(extension)) extensions.push(extension);
-			}
-			return extensions;
-		}
-		/** @internal */
-		_buildCalendarOptions() {
-			const theme = this._getEffectiveTheme();
-			const vcpTheme = !theme || theme === "auto" ? "system" : theme;
-			const vcpOptions = this._config.vcpOptions;
-			const extensions = this._calendarExtensions(vcpOptions.extensions);
-			const calendarOptions = {
-				...vcpOptions,
-				...extensions.length > 0 ? { extensions } : {},
-				inputMode: !this._isInline,
-				positionToInput: this._config.placement,
-				firstWeekday: this._config.firstWeekday,
-				locale: this._config.locale,
-				selectionDatesMode: this._config.selectionMode,
-				selectedDates: this._config.selectedDates,
-				displayMonthsCount: this._config.displayMonthsCount,
-				enableWeekNumbers: this._config.weekNumbers || Boolean(vcpOptions.enableWeekNumbers),
-				type: this._config.displayMonthsCount > 1 ? "multiple" : "default",
-				selectedTheme: vcpTheme,
-				themeAttrDetect: "[data-bs-theme]",
-				onClickDate: (self, event) => this._handleDateClick(self, event),
-				onInit: (self) => {
-					this._syncThemeAttribute(self.context.mainElement);
-				},
-				onShow: () => this._handlePluginShow(),
-				onHide: () => this._handlePluginHide()
-			};
-			const [firstSelected] = this._config.selectedDates;
-			if (firstSelected) {
-				const firstDate = this._parseDate(firstSelected);
-				calendarOptions.selectedMonth = firstDate.getMonth();
-				calendarOptions.selectedYear = firstDate.getFullYear();
-			}
-			if (this._config.dateMin) calendarOptions.dateMin = this._config.dateMin;
-			if (this._config.dateMax) calendarOptions.dateMax = this._config.dateMax;
-			return calendarOptions;
-		}
-		/** @internal */
-		_handleDateClick(self, event) {
-			const selectedDates = validDates(self.context.selectedDates);
-			this._selectedDates = selectedDates;
-			this._writeSelection(selectedDates);
-			const args = {
-				dates: selectedDates,
-				event
-			};
-			EventHandler.trigger(this._element, EVENT_CHANGE$3, args);
-			this._maybeHideAfterSelection(selectedDates);
-		}
-		_maybeHideAfterSelection(selectedDates) {
-			if (this._isInline) return;
-			if (this._config.selectionMode === "single" && selectedDates.length > 0 || this._config.selectionMode === "multiple-ranged" && selectedDates.length >= 2) {
-				window.clearTimeout(this._hideTimeout);
-				this._hideTimeout = window.setTimeout(() => void this.hide(), HIDE_DELAY);
-			}
-		}
-		_parseDate(dateStr) {
-			const [year = 0, month = 1, day = 1] = dateStr.split("-").map(Number);
-			return new Date(year, month - 1, day);
-		}
-		_formatDate(dateStr) {
-			const date = this._parseDate(dateStr);
-			const locale = this._config.locale === "default" ? void 0 : this._config.locale;
-			const { dateFormat } = this._config;
-			if (typeof dateFormat === "string") return formatPattern(date, this._formatPattern());
-			if (typeof dateFormat === "function") return dateFormat(date, locale);
-			if (dateFormat && typeof dateFormat === "object") return new Intl.DateTimeFormat(locale, dateFormat).format(date);
-			return date.toLocaleDateString(locale);
-		}
-		_formatPattern() {
-			const { dateFormat } = this._config;
-			if (typeof dateFormat !== "string") return null;
-			return dateFormat.toLowerCase() === "iso" ? ISO_FORMAT : dateFormat;
-		}
-		_dateSeparator() {
-			return this._config.selectionMode === "multiple-ranged" ? " – " : ", ";
-		}
-		_formatDateForInput(selectedDates) {
-			const dates = validDates(selectedDates);
-			if (dates.length === 0) return "";
-			if (dates.length === 1) return this._formatDate(dates[0]);
-			return dates.map((date) => this._formatDate(date)).join(this._dateSeparator());
-		}
-		_parseInputValue() {
-			const value = this._element.value.trim();
-			if (!value) return;
-			const written = writtenSelections.get(this._element);
-			if (written && written.text.trim() === value) {
-				this._select(written.dates);
-				return;
-			}
-			const pattern = this._formatPattern();
-			if (pattern) {
-				const dates = (this._config.selectionMode === "single" ? [value] : value.split(this._dateSeparator())).map((part) => parsePattern(part.trim(), pattern));
-				if (dates.every(Boolean)) {
-					this._select(dates);
-					return;
-				}
-			}
-			const date = DATE_PATTERN.test(value) ? this._parseDate(value) : new Date(value);
-			if (Number.isNaN(date.getTime())) return;
-			this._select([this._toIsoDate(date)]);
-		}
-		_select(dates) {
-			this._selectedDates = [...dates];
-			this._calendar?.set({
-				selectedDates: this._selectedDates,
-				...this._monthOf(this._selectedDates[0])
-			});
-		}
-		_toIsoDate(value) {
-			if (typeof value === "string" && DATE_PATTERN.test(value)) return value;
-			const date = value instanceof Date ? value : typeof value === "string" && DATE_PATTERN.test(value) ? this._parseDate(value) : new Date(value);
-			if (Number.isNaN(date.getTime())) return String(value);
-			return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-		}
-		/** @internal */
-		_monthOf(value) {
-			if (!value || !DATE_PATTERN.test(value)) return {};
-			const date = this._parseDate(value);
-			return {
-				selectedMonth: date.getMonth(),
-				selectedYear: date.getFullYear()
-			};
-		}
-	};
-	/**
-	* Data API implementation
-	*/
-	EventHandler.on(document, EVENT_CLICK_DATA_API$7, SELECTOR_DATA_TOGGLE$11, function(event) {
-		if (this.tagName === "INPUT" || this.dataset.bsInline === "true" || this.dataset.tblrInline === "true") return;
-		event.preventDefault();
-		Datepicker.getOrCreateInstance(this).toggle();
-	});
-	EventHandler.on(document, EVENT_FOCUSIN_DATA_API, SELECTOR_DATA_TOGGLE$11, function() {
-		if (this.tagName !== "INPUT") return;
-		Datepicker.getOrCreateInstance(this).show();
-	});
-	initAll(SELECTOR_DATA_TOGGLE$11, Datepicker, (element) => {
-		const { dataset } = element;
-		return dataset.bsInline === "true" || dataset.tblrInline === "true" || "bsSelectedDates" in dataset || "tblrSelectedDates" in dataset || "bsBoundInput" in dataset || "tblrBoundInput" in dataset || Boolean(element.value);
-	});
-	// js/src/input-mask.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Tabler input-mask.ts
-	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	/**
-	* Constants
-	*/
-	var NAME$23 = "input-mask";
-	var ATTRIBUTE_MASK = "data-mask";
-	var ATTRIBUTE_VISIBLE = "data-mask-visible";
-	var SELECTOR_DATA_MASK = `[${ATTRIBUTE_MASK}]`;
-	var Default$20 = {
-		mask: "",
-		lazy: true
-	};
-	var DefaultType$20 = {
-		mask: "(string|function|regexp|object|array)",
-		lazy: "boolean"
-	};
-	/**
-	* Class definition
-	*
-	* Wraps the IMask plugin (https://imask.js.org), loaded separately as
-	* `window.IMask`. Without the plugin the component is inert.
-	*/
-	var InputMask = class extends BaseComponent {
-		constructor(element, config) {
-			super(element, config);
-			this._mask = null;
-			if (!this._element || !this._config.mask || !window.IMask) return;
-			this._mask = new window.IMask(this._element, { ...this._config });
-		}
-		static get Default() {
-			return Default$20;
-		}
-		static get DefaultType() {
-			return DefaultType$20;
-		}
-		static get NAME() {
-			return NAME$23;
-		}
-		/** The IMask instance, for options the component does not expose. */
-		get mask() {
-			return this._mask;
-		}
-		update() {
-			this._mask?.updateValue();
-		}
-		dispose() {
-			this._mask?.destroy();
-			super.dispose();
-		}
-		_mergeConfigObj(config, element) {
-			const dataOptions = {};
-			const mask = element?.getAttribute(ATTRIBUTE_MASK);
-			if (mask) dataOptions.mask = mask;
-			if (element?.hasAttribute(ATTRIBUTE_VISIBLE)) dataOptions.lazy = element.getAttribute(ATTRIBUTE_VISIBLE) === "false";
-			return super._mergeConfigObj({
-				...dataOptions,
-				...config
-			}, element);
-		}
-	};
-	/**
-	* Data API implementation
-	*/
-	initAll(SELECTOR_DATA_MASK, InputMask);
+	registerPlugin(Clipboard, { selector: SELECTOR_DATA_TOGGLE$19 });
 	var bottom = "bottom";
 	var right = "right";
 	var left = "left";
@@ -3237,1292 +2326,6 @@
 		viewport: () => viewport,
 		write: () => write
 	});
-	// js/src/bootstrap/alert.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap alert.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var NAME$22 = "alert";
-	var EVENT_KEY$15 = `.bs.alert`;
-	var EVENT_CLOSE = `close${EVENT_KEY$15}`;
-	var EVENT_CLOSED = `closed${EVENT_KEY$15}`;
-	var CLASS_NAME_FADE$5 = "fade";
-	var CLASS_NAME_SHOW$9 = "show";
-	var Alert = class Alert extends BaseComponent {
-		static get NAME() {
-			return NAME$22;
-		}
-		close() {
-			if (EventHandler.trigger(this._element, EVENT_CLOSE)?.defaultPrevented) return;
-			this._element.classList.remove(CLASS_NAME_SHOW$9);
-			const isAnimated = this._element.classList.contains(CLASS_NAME_FADE$5);
-			this._queueCallback(() => this._destroyElement(), this._element, isAnimated);
-		}
-		_destroyElement() {
-			this._element.remove();
-			EventHandler.trigger(this._element, EVENT_CLOSED);
-			this.dispose();
-		}
-		static jQueryInterface(config) {
-			return this.each(function() {
-				const data = Alert.getOrCreateInstance(this);
-				if (typeof config !== "string") return;
-				if (data[config] === void 0 || config.startsWith("_") || config === "constructor") throw new TypeError(`No method named "${config}"`);
-				data[config](this);
-			});
-		}
-	};
-	enableDismissTrigger(Alert, "close");
-	defineJQueryPlugin(Alert);
-	// js/src/bootstrap/button.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap button.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var NAME$21 = "button";
-	var EVENT_KEY$14 = `.bs.button`;
-	var DATA_API_KEY$6 = ".data-api";
-	var CLASS_NAME_ACTIVE$6 = "active";
-	var SELECTOR_DATA_TOGGLE$10 = "[data-bs-toggle=\"button\"], [data-tblr-toggle=\"button\"]";
-	var EVENT_CLICK_DATA_API$6 = `click${EVENT_KEY$14}${DATA_API_KEY$6}`;
-	var Button = class Button extends BaseComponent {
-		static get NAME() {
-			return NAME$21;
-		}
-		toggle() {
-			this._element.setAttribute("aria-pressed", String(this._element.classList.toggle(CLASS_NAME_ACTIVE$6)));
-		}
-		static jQueryInterface(config) {
-			return this.each(function() {
-				const data = Button.getOrCreateInstance(this);
-				if (config === "toggle") data.toggle();
-			});
-		}
-	};
-	EventHandler.on(document, EVENT_CLICK_DATA_API$6, SELECTOR_DATA_TOGGLE$10, (event) => {
-		event.preventDefault();
-		const target = event.target?.closest(SELECTOR_DATA_TOGGLE$10);
-		if (!target) return;
-		Button.getOrCreateInstance(target).toggle();
-	});
-	defineJQueryPlugin(Button);
-	// js/src/bootstrap/util/swipe.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap util/swipe.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var NAME$20 = "swipe";
-	var EVENT_KEY$13 = ".bs.swipe";
-	var EVENT_TOUCHSTART = `touchstart${EVENT_KEY$13}`;
-	var EVENT_TOUCHMOVE = `touchmove${EVENT_KEY$13}`;
-	var EVENT_TOUCHEND = `touchend${EVENT_KEY$13}`;
-	var EVENT_POINTERDOWN = `pointerdown${EVENT_KEY$13}`;
-	var EVENT_POINTERUP = `pointerup${EVENT_KEY$13}`;
-	var POINTER_TYPE_TOUCH = "touch";
-	var POINTER_TYPE_PEN = "pen";
-	var CLASS_NAME_POINTER_EVENT = "pointer-event";
-	var SWIPE_THRESHOLD = 40;
-	var Default$19 = {
-		endCallback: null,
-		leftCallback: null,
-		rightCallback: null
-	};
-	var DefaultType$19 = {
-		endCallback: "(function|null)",
-		leftCallback: "(function|null)",
-		rightCallback: "(function|null)"
-	};
-	var Swipe = class Swipe extends Config {
-		constructor(element, config) {
-			super();
-			this._element = element;
-			if (!element || !Swipe.isSupported()) return;
-			this._config = this._getConfig(config);
-			this._deltaX = 0;
-			this._supportPointerEvents = Boolean(window.PointerEvent);
-			this._initEvents();
-		}
-		static get Default() {
-			return Default$19;
-		}
-		static get DefaultType() {
-			return DefaultType$19;
-		}
-		static get NAME() {
-			return NAME$20;
-		}
-		dispose() {
-			EventHandler.off(this._element, EVENT_KEY$13);
-		}
-		_start(event) {
-			if (!this._supportPointerEvents) {
-				this._deltaX = event.touches[0].clientX;
-				return;
-			}
-			if (this._eventIsPointerPenTouch(event)) this._deltaX = event.clientX;
-		}
-		_end(event) {
-			if (this._eventIsPointerPenTouch(event)) this._deltaX = event.clientX - this._deltaX;
-			this._handleSwipe();
-			execute(this._config.endCallback);
-		}
-		_move(event) {
-			this._deltaX = event.touches && event.touches.length > 1 ? 0 : event.touches[0].clientX - this._deltaX;
-		}
-		_handleSwipe() {
-			const absDeltaX = Math.abs(this._deltaX);
-			if (absDeltaX <= SWIPE_THRESHOLD) return;
-			const direction = absDeltaX / this._deltaX;
-			this._deltaX = 0;
-			if (!direction) return;
-			execute(direction > 0 ? this._config.rightCallback : this._config.leftCallback);
-		}
-		_initEvents() {
-			if (this._supportPointerEvents) {
-				EventHandler.on(this._element, EVENT_POINTERDOWN, (event) => this._start(event));
-				EventHandler.on(this._element, EVENT_POINTERUP, (event) => this._end(event));
-				this._element.classList.add(CLASS_NAME_POINTER_EVENT);
-			} else {
-				EventHandler.on(this._element, EVENT_TOUCHSTART, (event) => this._start(event));
-				EventHandler.on(this._element, EVENT_TOUCHMOVE, (event) => this._move(event));
-				EventHandler.on(this._element, EVENT_TOUCHEND, (event) => this._end(event));
-			}
-		}
-		_eventIsPointerPenTouch(event) {
-			return this._supportPointerEvents && (event.pointerType === POINTER_TYPE_PEN || event.pointerType === POINTER_TYPE_TOUCH);
-		}
-		static isSupported() {
-			return "ontouchstart" in document.documentElement || navigator.maxTouchPoints > 0;
-		}
-	};
-	// js/src/bootstrap/carousel.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap carousel.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var NAME$19 = "carousel";
-	var EVENT_KEY$12 = `.bs.carousel`;
-	var DATA_API_KEY$5 = ".data-api";
-	var ARROW_LEFT_KEY$1 = "ArrowLeft";
-	var ARROW_RIGHT_KEY$1 = "ArrowRight";
-	var TOUCHEVENT_COMPAT_WAIT = 500;
-	var ORDER_NEXT = "next";
-	var ORDER_PREV = "prev";
-	var DIRECTION_LEFT = "left";
-	var DIRECTION_RIGHT = "right";
-	var EVENT_SLIDE = `slide${EVENT_KEY$12}`;
-	var EVENT_SLID = `slid${EVENT_KEY$12}`;
-	var EVENT_KEYDOWN$1 = `keydown${EVENT_KEY$12}`;
-	var EVENT_MOUSEENTER$1 = `mouseenter${EVENT_KEY$12}`;
-	var EVENT_MOUSELEAVE$1 = `mouseleave${EVENT_KEY$12}`;
-	var EVENT_DRAG_START = `dragstart${EVENT_KEY$12}`;
-	var EVENT_LOAD_DATA_API$3 = `load${EVENT_KEY$12}${DATA_API_KEY$5}`;
-	var EVENT_CLICK_DATA_API$5 = `click${EVENT_KEY$12}${DATA_API_KEY$5}`;
-	var CLASS_NAME_CAROUSEL = "carousel";
-	var CLASS_NAME_ACTIVE$5 = "active";
-	var CLASS_NAME_SLIDE = "slide";
-	var CLASS_NAME_END = "carousel-item-end";
-	var CLASS_NAME_START = "carousel-item-start";
-	var CLASS_NAME_NEXT = "carousel-item-next";
-	var CLASS_NAME_PREV = "carousel-item-prev";
-	var SELECTOR_ACTIVE = ".active";
-	var SELECTOR_ITEM = ".carousel-item";
-	var SELECTOR_ACTIVE_ITEM = ".active.carousel-item";
-	var SELECTOR_ITEM_IMG = ".carousel-item img";
-	var SELECTOR_INDICATORS = ".carousel-indicators";
-	var SELECTOR_DATA_SLIDE = "[data-bs-slide], [data-bs-slide-to], [data-tblr-slide], [data-tblr-slide-to]";
-	var SELECTOR_DATA_RIDE = "[data-bs-ride=\"carousel\"], [data-tblr-ride=\"carousel\"]";
-	var KEY_TO_DIRECTION = {
-		[ARROW_LEFT_KEY$1]: DIRECTION_RIGHT,
-		[ARROW_RIGHT_KEY$1]: DIRECTION_LEFT
-	};
-	var Default$18 = {
-		interval: 5e3,
-		keyboard: true,
-		pause: "hover",
-		ride: false,
-		touch: true,
-		wrap: true
-	};
-	var DefaultType$18 = {
-		interval: "(number|boolean)",
-		keyboard: "boolean",
-		pause: "(string|boolean)",
-		ride: "(boolean|string)",
-		touch: "boolean",
-		wrap: "boolean"
-	};
-	var Carousel = class Carousel extends BaseComponent {
-		constructor(element, config) {
-			super(element, config);
-			this._interval = null;
-			this._activeElement = null;
-			this._isSliding = false;
-			this.touchTimeout = null;
-			this._swipeHelper = null;
-			this._indicatorsElement = SelectorEngine.findOne(SELECTOR_INDICATORS, this._element);
-			this._addEventListeners();
-			if (this._config.ride === CLASS_NAME_CAROUSEL) this.cycle();
-		}
-		static get Default() {
-			return Default$18;
-		}
-		static get DefaultType() {
-			return DefaultType$18;
-		}
-		static get NAME() {
-			return NAME$19;
-		}
-		next() {
-			this._slide(ORDER_NEXT);
-		}
-		nextWhenVisible() {
-			if (!document.hidden && isVisible(this._element)) this.next();
-		}
-		prev() {
-			this._slide(ORDER_PREV);
-		}
-		pause() {
-			if (this._isSliding) triggerTransitionEnd(this._element);
-			this._clearInterval();
-		}
-		cycle() {
-			this._clearInterval();
-			this._updateInterval();
-			this._interval = setInterval(() => this.nextWhenVisible(), this._config.interval);
-		}
-		_maybeEnableCycle() {
-			if (!this._config.ride) return;
-			if (this._isSliding) {
-				EventHandler.one(this._element, EVENT_SLID, () => this.cycle());
-				return;
-			}
-			this.cycle();
-		}
-		to(index) {
-			const items = this._getItems();
-			if (index > items.length - 1 || index < 0) return;
-			if (this._isSliding) {
-				EventHandler.one(this._element, EVENT_SLID, () => this.to(index));
-				return;
-			}
-			const activeIndex = this._getItemIndex(this._getActive());
-			if (activeIndex === index) return;
-			const order = index > activeIndex ? ORDER_NEXT : ORDER_PREV;
-			this._slide(order, items[index]);
-		}
-		dispose() {
-			if (this._swipeHelper) this._swipeHelper.dispose();
-			super.dispose();
-		}
-		_configAfterMerge(config) {
-			config.defaultInterval = config.interval;
-			return config;
-		}
-		_addEventListeners() {
-			if (this._config.keyboard) EventHandler.on(this._element, EVENT_KEYDOWN$1, (event) => this._keydown(event));
-			if (this._config.pause === "hover") {
-				EventHandler.on(this._element, EVENT_MOUSEENTER$1, () => this.pause());
-				EventHandler.on(this._element, EVENT_MOUSELEAVE$1, () => this._maybeEnableCycle());
-			}
-			if (this._config.touch && Swipe.isSupported()) this._addTouchEventListeners();
-		}
-		_addTouchEventListeners() {
-			for (const img of SelectorEngine.find(SELECTOR_ITEM_IMG, this._element)) EventHandler.on(img, EVENT_DRAG_START, (event) => event.preventDefault());
-			const endCallBack = () => {
-				if (this._config.pause !== "hover") return;
-				this.pause();
-				if (this.touchTimeout) clearTimeout(this.touchTimeout);
-				this.touchTimeout = setTimeout(() => this._maybeEnableCycle(), TOUCHEVENT_COMPAT_WAIT + this._config.interval);
-			};
-			const swipeConfig = {
-				leftCallback: () => this._slide(this._directionToOrder(DIRECTION_LEFT)),
-				rightCallback: () => this._slide(this._directionToOrder(DIRECTION_RIGHT)),
-				endCallback: endCallBack
-			};
-			this._swipeHelper = new Swipe(this._element, swipeConfig);
-		}
-		_keydown(event) {
-			if (/input|textarea/i.test(event.target.tagName)) return;
-			const direction = KEY_TO_DIRECTION[event.key];
-			if (direction) {
-				event.preventDefault();
-				this._slide(this._directionToOrder(direction));
-			}
-		}
-		_getItemIndex(element) {
-			return this._getItems().indexOf(element);
-		}
-		_setActiveIndicatorElement(index) {
-			if (!this._indicatorsElement) return;
-			const activeIndicator = SelectorEngine.findOne(SELECTOR_ACTIVE, this._indicatorsElement);
-			activeIndicator.classList.remove(CLASS_NAME_ACTIVE$5);
-			activeIndicator.removeAttribute("aria-current");
-			const newActiveIndicator = SelectorEngine.findOne(`[data-bs-slide-to="${index}"], [data-tblr-slide-to="${index}"]`, this._indicatorsElement);
-			if (newActiveIndicator) {
-				newActiveIndicator.classList.add(CLASS_NAME_ACTIVE$5);
-				newActiveIndicator.setAttribute("aria-current", "true");
-			}
-		}
-		_updateInterval() {
-			const element = this._activeElement || this._getActive();
-			if (!element) return;
-			const elementInterval = Number.parseInt(element.getAttribute("data-bs-interval") || element.getAttribute("data-tblr-interval") || "", 10);
-			this._config.interval = elementInterval || (this._config.defaultInterval ?? this._config.interval);
-		}
-		_slide(order, element = null) {
-			if (this._isSliding) return;
-			const activeElement = this._getActive();
-			const isNext = order === ORDER_NEXT;
-			const nextElement = element || getNextActiveElement(this._getItems(), activeElement, isNext, this._config.wrap);
-			if (nextElement === activeElement) return;
-			const nextElementIndex = this._getItemIndex(nextElement);
-			const triggerEvent = (eventName) => {
-				return EventHandler.trigger(this._element, eventName, {
-					relatedTarget: nextElement,
-					direction: this._orderToDirection(order),
-					from: this._getItemIndex(activeElement),
-					to: nextElementIndex
-				});
-			};
-			if (triggerEvent(EVENT_SLIDE)?.defaultPrevented) return;
-			if (!activeElement || !nextElement) return;
-			const isCycling = Boolean(this._interval);
-			this.pause();
-			this._isSliding = true;
-			this._setActiveIndicatorElement(nextElementIndex);
-			this._activeElement = nextElement;
-			const directionalClassName = isNext ? CLASS_NAME_START : CLASS_NAME_END;
-			const orderClassName = isNext ? CLASS_NAME_NEXT : CLASS_NAME_PREV;
-			nextElement.classList.add(orderClassName);
-			reflow(nextElement);
-			activeElement.classList.add(directionalClassName);
-			nextElement.classList.add(directionalClassName);
-			const completeCallBack = () => {
-				nextElement.classList.remove(directionalClassName, orderClassName);
-				nextElement.classList.add(CLASS_NAME_ACTIVE$5);
-				activeElement.classList.remove(CLASS_NAME_ACTIVE$5, orderClassName, directionalClassName);
-				this._isSliding = false;
-				triggerEvent(EVENT_SLID);
-			};
-			this._queueCallback(completeCallBack, activeElement, this._isAnimated());
-			if (isCycling) this.cycle();
-		}
-		_isAnimated() {
-			return this._element.classList.contains(CLASS_NAME_SLIDE);
-		}
-		_getActive() {
-			return SelectorEngine.findOne(SELECTOR_ACTIVE_ITEM, this._element);
-		}
-		_getItems() {
-			return SelectorEngine.find(SELECTOR_ITEM, this._element);
-		}
-		_clearInterval() {
-			if (this._interval) {
-				clearInterval(this._interval);
-				this._interval = null;
-			}
-		}
-		_directionToOrder(direction) {
-			if (isRTL()) return direction === DIRECTION_LEFT ? ORDER_PREV : ORDER_NEXT;
-			return direction === DIRECTION_LEFT ? ORDER_NEXT : ORDER_PREV;
-		}
-		_orderToDirection(order) {
-			if (isRTL()) return order === ORDER_PREV ? DIRECTION_LEFT : DIRECTION_RIGHT;
-			return order === ORDER_PREV ? DIRECTION_RIGHT : DIRECTION_LEFT;
-		}
-		static jQueryInterface(config) {
-			return this.each(function() {
-				const data = Carousel.getOrCreateInstance(this, config);
-				if (typeof config === "number") {
-					data.to(config);
-					return;
-				}
-				if (typeof config === "string") {
-					if (data[config] === void 0 || config.startsWith("_") || config === "constructor") throw new TypeError(`No method named "${config}"`);
-					data[config]();
-				}
-			});
-		}
-	};
-	EventHandler.on(document, EVENT_CLICK_DATA_API$5, SELECTOR_DATA_SLIDE, function(event) {
-		const target = SelectorEngine.getElementFromSelector(this);
-		if (!target || !target.classList.contains(CLASS_NAME_CAROUSEL)) return;
-		event.preventDefault();
-		const carousel = Carousel.getOrCreateInstance(target);
-		const slideIndex = this.getAttribute("data-bs-slide-to") || this.getAttribute("data-tblr-slide-to");
-		if (slideIndex) {
-			carousel.to(Number(slideIndex));
-			carousel._maybeEnableCycle();
-			return;
-		}
-		if (Manipulator.getDataAttribute(this, "slide") === "next") {
-			carousel.next();
-			carousel._maybeEnableCycle();
-			return;
-		}
-		carousel.prev();
-		carousel._maybeEnableCycle();
-	});
-	EventHandler.on(window, EVENT_LOAD_DATA_API$3, () => {
-		const carousels = SelectorEngine.find(SELECTOR_DATA_RIDE);
-		for (const carousel of carousels) Carousel.getOrCreateInstance(carousel);
-	});
-	defineJQueryPlugin(Carousel);
-	// js/src/bootstrap/collapse.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap collapse.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var NAME$18 = "collapse";
-	var EVENT_KEY$11 = `.bs.collapse`;
-	var DATA_API_KEY$4 = ".data-api";
-	var EVENT_SHOW$6 = `show${EVENT_KEY$11}`;
-	var EVENT_SHOWN$6 = `shown${EVENT_KEY$11}`;
-	var EVENT_HIDE$6 = `hide${EVENT_KEY$11}`;
-	var EVENT_HIDDEN$6 = `hidden${EVENT_KEY$11}`;
-	var EVENT_CLICK_DATA_API$4 = `click${EVENT_KEY$11}${DATA_API_KEY$4}`;
-	var CLASS_NAME_SHOW$8 = "show";
-	var CLASS_NAME_COLLAPSE = "collapse";
-	var CLASS_NAME_COLLAPSING = "collapsing";
-	var CLASS_NAME_COLLAPSED = "collapsed";
-	var CLASS_NAME_DEEPER_CHILDREN = `:scope .${CLASS_NAME_COLLAPSE} .${CLASS_NAME_COLLAPSE}`;
-	var CLASS_NAME_HORIZONTAL = "collapse-horizontal";
-	var WIDTH = "width";
-	var HEIGHT = "height";
-	var SELECTOR_ACTIVES = ".collapse.show, .collapse.collapsing";
-	var SELECTOR_DATA_TOGGLE$9 = "[data-bs-toggle=\"collapse\"], [data-tblr-toggle=\"collapse\"]";
-	var Default$17 = {
-		parent: null,
-		toggle: true
-	};
-	var DefaultType$17 = {
-		parent: "(null|element)",
-		toggle: "boolean"
-	};
-	var Collapse = class Collapse extends BaseComponent {
-		constructor(element, config) {
-			super(element, config);
-			this._isTransitioning = false;
-			this._triggerArray = [];
-			const toggleList = SelectorEngine.find(SELECTOR_DATA_TOGGLE$9);
-			for (const elem of toggleList) {
-				const selector = SelectorEngine.getSelectorFromElement(elem);
-				const filterElement = SelectorEngine.find(selector).filter((foundElement) => foundElement === this._element);
-				if (selector !== null && filterElement.length) this._triggerArray.push(elem);
-			}
-			this._initializeChildren();
-			if (!this._config.parent) this._addAriaAndCollapsedClass(this._triggerArray, this._isShown());
-			if (this._config.toggle) this.toggle();
-		}
-		static get Default() {
-			return Default$17;
-		}
-		static get DefaultType() {
-			return DefaultType$17;
-		}
-		static get NAME() {
-			return NAME$18;
-		}
-		toggle() {
-			if (this._isShown()) this.hide();
-			else this.show();
-		}
-		show() {
-			if (this._isTransitioning || this._isShown()) return;
-			let activeChildren = [];
-			if (this._config.parent) activeChildren = this._getFirstLevelChildren(SELECTOR_ACTIVES).filter((element) => element !== this._element).map((element) => Collapse.getOrCreateInstance(element, { toggle: false }));
-			if (activeChildren.length && activeChildren[0]._isTransitioning) return;
-			if (EventHandler.trigger(this._element, EVENT_SHOW$6)?.defaultPrevented) return;
-			for (const activeInstance of activeChildren) activeInstance.hide();
-			const dimension = this._getDimension();
-			this._element.classList.remove(CLASS_NAME_COLLAPSE);
-			this._element.classList.add(CLASS_NAME_COLLAPSING);
-			this._element.style[dimension] = "0";
-			this._addAriaAndCollapsedClass(this._triggerArray, true);
-			this._isTransitioning = true;
-			const complete = () => {
-				this._isTransitioning = false;
-				this._element.classList.remove(CLASS_NAME_COLLAPSING);
-				this._element.classList.add(CLASS_NAME_COLLAPSE, CLASS_NAME_SHOW$8);
-				this._element.style[dimension] = "";
-				EventHandler.trigger(this._element, EVENT_SHOWN$6);
-			};
-			const scrollSize = `scroll${dimension[0].toUpperCase() + dimension.slice(1)}`;
-			this._queueCallback(complete, this._element, true);
-			this._element.style[dimension] = `${this._element[scrollSize]}px`;
-		}
-		hide() {
-			if (this._isTransitioning || !this._isShown()) return;
-			if (EventHandler.trigger(this._element, EVENT_HIDE$6)?.defaultPrevented) return;
-			const dimension = this._getDimension();
-			this._element.style[dimension] = `${this._element.getBoundingClientRect()[dimension]}px`;
-			reflow(this._element);
-			this._element.classList.add(CLASS_NAME_COLLAPSING);
-			this._element.classList.remove(CLASS_NAME_COLLAPSE, CLASS_NAME_SHOW$8);
-			for (const trigger of this._triggerArray) {
-				const element = SelectorEngine.getElementFromSelector(trigger);
-				if (element && !this._isShown(element)) this._addAriaAndCollapsedClass([trigger], false);
-			}
-			this._isTransitioning = true;
-			const complete = () => {
-				this._isTransitioning = false;
-				this._element.classList.remove(CLASS_NAME_COLLAPSING);
-				this._element.classList.add(CLASS_NAME_COLLAPSE);
-				EventHandler.trigger(this._element, EVENT_HIDDEN$6);
-			};
-			this._element.style[dimension] = "";
-			this._queueCallback(complete, this._element, true);
-		}
-		_isShown(element = this._element) {
-			return element.classList.contains(CLASS_NAME_SHOW$8);
-		}
-		_configAfterMerge(config) {
-			config.toggle = Boolean(config.toggle);
-			config.parent = getElement(config.parent);
-			return config;
-		}
-		_getDimension() {
-			return this._element.classList.contains(CLASS_NAME_HORIZONTAL) ? WIDTH : HEIGHT;
-		}
-		_initializeChildren() {
-			if (!this._config.parent) return;
-			const children = this._getFirstLevelChildren(SELECTOR_DATA_TOGGLE$9);
-			for (const element of children) {
-				const selected = SelectorEngine.getElementFromSelector(element);
-				if (selected) this._addAriaAndCollapsedClass([element], this._isShown(selected));
-			}
-		}
-		_getFirstLevelChildren(selector) {
-			const children = SelectorEngine.find(CLASS_NAME_DEEPER_CHILDREN, this._config.parent);
-			return SelectorEngine.find(selector, this._config.parent).filter((element) => !children.includes(element));
-		}
-		_addAriaAndCollapsedClass(triggerArray, isOpen) {
-			if (!triggerArray.length) return;
-			for (const element of triggerArray) {
-				element.classList.toggle(CLASS_NAME_COLLAPSED, !isOpen);
-				element.setAttribute("aria-expanded", String(isOpen));
-			}
-		}
-		static jQueryInterface(config) {
-			const _config = {};
-			if (typeof config === "string" && /show|hide/.test(config)) _config.toggle = false;
-			return this.each(function() {
-				const data = Collapse.getOrCreateInstance(this, _config);
-				if (typeof config === "string") {
-					if (typeof data[config] === "undefined") throw new TypeError(`No method named "${config}"`);
-					data[config]();
-				}
-			});
-		}
-	};
-	EventHandler.on(document, EVENT_CLICK_DATA_API$4, SELECTOR_DATA_TOGGLE$9, function(event) {
-		const { delegateTarget } = event;
-		if (event.target.tagName === "A" || delegateTarget && delegateTarget.tagName === "A") event.preventDefault();
-		for (const element of SelectorEngine.getMultipleElementsFromSelector(this)) Collapse.getOrCreateInstance(element, { toggle: false }).toggle();
-	});
-	defineJQueryPlugin(Collapse);
-	// js/src/bootstrap/dropdown.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap dropdown.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var NAME$17 = "dropdown";
-	var EVENT_KEY$10 = `.bs.dropdown`;
-	var DATA_API_KEY$3 = ".data-api";
-	var ESCAPE_KEY$2 = "Escape";
-	var TAB_KEY$1 = "Tab";
-	var ARROW_UP_KEY$1 = "ArrowUp";
-	var ARROW_DOWN_KEY$1 = "ArrowDown";
-	var RIGHT_MOUSE_BUTTON = 2;
-	var EVENT_HIDE$5 = `hide${EVENT_KEY$10}`;
-	var EVENT_HIDDEN$5 = `hidden${EVENT_KEY$10}`;
-	var EVENT_SHOW$5 = `show${EVENT_KEY$10}`;
-	var EVENT_SHOWN$5 = `shown${EVENT_KEY$10}`;
-	var EVENT_CLICK_DATA_API$3 = `click${EVENT_KEY$10}${DATA_API_KEY$3}`;
-	var EVENT_KEYDOWN_DATA_API = `keydown${EVENT_KEY$10}${DATA_API_KEY$3}`;
-	var EVENT_KEYUP_DATA_API = `keyup${EVENT_KEY$10}${DATA_API_KEY$3}`;
-	var CLASS_NAME_SHOW$7 = "show";
-	var CLASS_NAME_DROPUP$1 = "dropup";
-	var CLASS_NAME_DROPEND = "dropend";
-	var CLASS_NAME_DROPSTART = "dropstart";
-	var CLASS_NAME_DROPUP_CENTER = "dropup-center";
-	var CLASS_NAME_DROPDOWN_CENTER = "dropdown-center";
-	var SELECTOR_DATA_TOGGLE$8 = "[data-bs-toggle=\"dropdown\"]:not(.disabled):not(:disabled), [data-tblr-toggle=\"dropdown\"]:not(.disabled):not(:disabled)";
-	var SELECTOR_DATA_TOGGLE_SHOWN = SELECTOR_DATA_TOGGLE$8.split(", ").map((selector) => `${selector}.${CLASS_NAME_SHOW$7}`).join(", ");
-	var SELECTOR_MENU$1 = ".dropdown-menu";
-	var SELECTOR_NAVBAR = ".navbar";
-	var SELECTOR_NAVBAR_NAV = ".navbar-nav";
-	var SELECTOR_VISIBLE_ITEMS = ".dropdown-menu .dropdown-item:not(.disabled):not(:disabled)";
-	var PLACEMENT_TOP = isRTL() ? "top-end" : "top-start";
-	var PLACEMENT_TOPEND = isRTL() ? "top-start" : "top-end";
-	var PLACEMENT_BOTTOM = isRTL() ? "bottom-end" : "bottom-start";
-	var PLACEMENT_BOTTOMEND = isRTL() ? "bottom-start" : "bottom-end";
-	var PLACEMENT_RIGHT = isRTL() ? "left-start" : "right-start";
-	var PLACEMENT_LEFT = isRTL() ? "right-start" : "left-start";
-	var PLACEMENT_TOPCENTER = "top";
-	var PLACEMENT_BOTTOMCENTER = "bottom";
-	var Default$16 = {
-		autoClose: true,
-		boundary: "clippingParents",
-		display: "dynamic",
-		offset: [0, 2],
-		popperConfig: null,
-		reference: "toggle"
-	};
-	var DefaultType$16 = {
-		autoClose: "(boolean|string)",
-		boundary: "(string|element)",
-		display: "string",
-		offset: "(array|string|function)",
-		popperConfig: "(null|object|function)",
-		reference: "(string|element|object)"
-	};
-	var Dropdown = class Dropdown extends BaseComponent {
-		constructor(element, config) {
-			super(element, config);
-			this._popper = null;
-			this._parent = this._element.parentNode;
-			this._menu = SelectorEngine.next(this._element, SELECTOR_MENU$1)[0] || SelectorEngine.prev(this._element, SELECTOR_MENU$1)[0] || SelectorEngine.findOne(SELECTOR_MENU$1, this._parent);
-			this._inNavbar = this._detectNavbar();
-		}
-		static get Default() {
-			return Default$16;
-		}
-		static get DefaultType() {
-			return DefaultType$16;
-		}
-		static get NAME() {
-			return NAME$17;
-		}
-		toggle() {
-			if (this._isShown()) this.hide();
-			else this.show();
-		}
-		show() {
-			if (isDisabled(this._element) || this._isShown()) return;
-			const relatedTarget = { relatedTarget: this._element };
-			if (EventHandler.trigger(this._element, EVENT_SHOW$5, relatedTarget)?.defaultPrevented) return;
-			this._createPopper();
-			if ("ontouchstart" in document.documentElement && !this._parent.closest(SELECTOR_NAVBAR_NAV)) for (const element of Array.from(document.body.children)) EventHandler.on(element, "mouseover", noop);
-			this._element.focus();
-			this._element.setAttribute("aria-expanded", "true");
-			this._menu.classList.add(CLASS_NAME_SHOW$7);
-			this._element.classList.add(CLASS_NAME_SHOW$7);
-			EventHandler.trigger(this._element, EVENT_SHOWN$5, relatedTarget);
-		}
-		hide() {
-			if (isDisabled(this._element) || !this._isShown()) return;
-			const relatedTarget = { relatedTarget: this._element };
-			this._completeHide(relatedTarget);
-		}
-		dispose() {
-			if (this._popper) this._popper.destroy();
-			super.dispose();
-		}
-		update() {
-			this._inNavbar = this._detectNavbar();
-			if (this._popper) this._popper.update();
-		}
-		_completeHide(relatedTarget) {
-			if (EventHandler.trigger(this._element, EVENT_HIDE$5, relatedTarget)?.defaultPrevented) return;
-			if ("ontouchstart" in document.documentElement) for (const element of Array.from(document.body.children)) EventHandler.off(element, "mouseover", noop);
-			if (this._popper) this._popper.destroy();
-			this._menu.classList.remove(CLASS_NAME_SHOW$7);
-			this._element.classList.remove(CLASS_NAME_SHOW$7);
-			this._element.setAttribute("aria-expanded", "false");
-			Manipulator.removeDataAttribute(this._menu, "popper");
-			EventHandler.trigger(this._element, EVENT_HIDDEN$5, relatedTarget);
-		}
-		_getConfig(config) {
-			const merged = super._getConfig(config);
-			if (typeof merged.reference === "object" && !isElement$1(merged.reference) && typeof merged.reference.getBoundingClientRect !== "function") throw new TypeError(`${NAME$17.toUpperCase()}: Option "reference" provided type "object" without a required "getBoundingClientRect" method.`);
-			return merged;
-		}
-		_createPopper() {
-			if (typeof lib_exports === "undefined") throw new TypeError("Bootstrap's dropdowns require Popper (https://popper.js.org/docs/v2/)");
-			let referenceElement = this._element;
-			if (this._config.reference === "parent") referenceElement = this._parent;
-			else if (isElement$1(this._config.reference)) referenceElement = getElement(this._config.reference);
-			else if (typeof this._config.reference === "object") referenceElement = this._config.reference;
-			const popperConfig = this._getPopperConfig();
-			this._popper = createPopper(referenceElement, this._menu, popperConfig);
-		}
-		_isShown() {
-			return this._menu.classList.contains(CLASS_NAME_SHOW$7);
-		}
-		_getPlacement() {
-			const parentDropdown = this._parent;
-			if (parentDropdown.classList.contains(CLASS_NAME_DROPEND)) return PLACEMENT_RIGHT;
-			if (parentDropdown.classList.contains(CLASS_NAME_DROPSTART)) return PLACEMENT_LEFT;
-			if (parentDropdown.classList.contains(CLASS_NAME_DROPUP_CENTER)) return PLACEMENT_TOPCENTER;
-			if (parentDropdown.classList.contains(CLASS_NAME_DROPDOWN_CENTER)) return PLACEMENT_BOTTOMCENTER;
-			const isEnd = getComputedStyle(this._menu).getPropertyValue("--bs-position").trim() === "end";
-			if (parentDropdown.classList.contains(CLASS_NAME_DROPUP$1)) return isEnd ? PLACEMENT_TOPEND : PLACEMENT_TOP;
-			return isEnd ? PLACEMENT_BOTTOMEND : PLACEMENT_BOTTOM;
-		}
-		_detectNavbar() {
-			return this._element.closest(SELECTOR_NAVBAR) !== null;
-		}
-		_getOffset() {
-			const { offset } = this._config;
-			if (typeof offset === "string") return offset.split(",").map((value) => Number.parseInt(value, 10));
-			if (typeof offset === "function") return (popperData) => offset(popperData, this._element);
-			return offset;
-		}
-		_getPopperConfig() {
-			const defaultBsPopperConfig = {
-				placement: this._getPlacement(),
-				modifiers: [{
-					name: "preventOverflow",
-					options: { boundary: this._config.boundary }
-				}, {
-					name: "offset",
-					options: { offset: this._getOffset() }
-				}]
-			};
-			if (this._inNavbar || this._config.display === "static") {
-				Manipulator.setDataAttribute(this._menu, "popper", "static");
-				defaultBsPopperConfig.modifiers = [{
-					name: "applyStyles",
-					enabled: false
-				}];
-			}
-			const popperConfig = execute(this._config.popperConfig, [void 0, defaultBsPopperConfig]);
-			return {
-				...defaultBsPopperConfig,
-				...typeof popperConfig === "object" && popperConfig !== null ? popperConfig : {}
-			};
-		}
-		_selectMenuItem({ key, target }) {
-			const items = SelectorEngine.find(SELECTOR_VISIBLE_ITEMS, this._menu).filter((element) => isVisible(element));
-			if (!items.length) return;
-			const activeElement = target;
-			getNextActiveElement(items, activeElement, key === ARROW_DOWN_KEY$1, !items.includes(activeElement)).focus();
-		}
-		static clearMenus(event) {
-			if (event.button === RIGHT_MOUSE_BUTTON || event.type === "keyup" && event.key !== TAB_KEY$1) return;
-			const openToggles = SelectorEngine.find(SELECTOR_DATA_TOGGLE_SHOWN);
-			for (const toggle of openToggles) {
-				const context = Dropdown.getInstance(toggle);
-				if (!context || context._config.autoClose === false) continue;
-				const composedPath = event.composedPath();
-				const isMenuTarget = composedPath.includes(context._menu);
-				if (composedPath.includes(context._element) || context._config.autoClose === "inside" && !isMenuTarget || context._config.autoClose === "outside" && isMenuTarget) continue;
-				if (context._menu.contains(event.target) && (event.type === "keyup" && event.key === TAB_KEY$1 || /input|select|option|textarea|form/i.test(event.target.tagName))) continue;
-				const relatedTarget = { relatedTarget: context._element };
-				if (event.type === "click") relatedTarget.clickEvent = event;
-				context._completeHide(relatedTarget);
-			}
-		}
-		static dataApiKeydownHandler(event) {
-			const isInput = /input|textarea/i.test(event.target.tagName);
-			const isEscapeEvent = event.key === ESCAPE_KEY$2;
-			const isUpOrDownEvent = [ARROW_UP_KEY$1, ARROW_DOWN_KEY$1].includes(event.key);
-			if (!isUpOrDownEvent && !isEscapeEvent) return;
-			if (isInput && !isEscapeEvent) return;
-			event.preventDefault();
-			const getToggleButton = this.matches(SELECTOR_DATA_TOGGLE$8) ? this : SelectorEngine.prev(this, SELECTOR_DATA_TOGGLE$8)[0] || SelectorEngine.next(this, SELECTOR_DATA_TOGGLE$8)[0] || SelectorEngine.findOne(SELECTOR_DATA_TOGGLE$8, event.delegateTarget.parentNode);
-			const instance = Dropdown.getOrCreateInstance(getToggleButton);
-			if (isUpOrDownEvent) {
-				event.stopPropagation();
-				instance.show();
-				instance._selectMenuItem(event);
-				return;
-			}
-			if (instance._isShown()) {
-				event.stopPropagation();
-				instance.hide();
-				getToggleButton.focus();
-			}
-		}
-		static jQueryInterface(config) {
-			return this.each(function() {
-				const data = Dropdown.getOrCreateInstance(this, config);
-				if (typeof config !== "string") return;
-				if (typeof data[config] === "undefined") throw new TypeError(`No method named "${config}"`);
-				data[config]();
-			});
-		}
-	};
-	EventHandler.on(document, EVENT_KEYDOWN_DATA_API, SELECTOR_DATA_TOGGLE$8, Dropdown.dataApiKeydownHandler);
-	EventHandler.on(document, EVENT_KEYDOWN_DATA_API, SELECTOR_MENU$1, Dropdown.dataApiKeydownHandler);
-	EventHandler.on(document, EVENT_CLICK_DATA_API$3, Dropdown.clearMenus);
-	EventHandler.on(document, EVENT_KEYUP_DATA_API, Dropdown.clearMenus);
-	EventHandler.on(document, EVENT_CLICK_DATA_API$3, SELECTOR_DATA_TOGGLE$8, function(event) {
-		event.preventDefault();
-		Dropdown.getOrCreateInstance(this).toggle();
-	});
-	defineJQueryPlugin(Dropdown);
-	// js/src/bootstrap/util/backdrop.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap util/backdrop.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var NAME$16 = "backdrop";
-	var CLASS_NAME_FADE$4 = "fade";
-	var CLASS_NAME_SHOW$6 = "show";
-	var EVENT_MOUSEDOWN = `mousedown.bs.${NAME$16}`;
-	var Default$15 = {
-		className: "modal-backdrop",
-		clickCallback: null,
-		isAnimated: false,
-		isVisible: true,
-		rootElement: "body"
-	};
-	var DefaultType$15 = {
-		className: "string",
-		clickCallback: "(function|null)",
-		isAnimated: "boolean",
-		isVisible: "boolean",
-		rootElement: "(element|string)"
-	};
-	var Backdrop = class extends Config {
-		constructor(config) {
-			super();
-			this._config = this._getConfig(config);
-			this._isAppended = false;
-			this._element = null;
-		}
-		static get Default() {
-			return Default$15;
-		}
-		static get DefaultType() {
-			return DefaultType$15;
-		}
-		static get NAME() {
-			return NAME$16;
-		}
-		show(callback) {
-			if (!this._config.isVisible) {
-				execute(callback);
-				return;
-			}
-			this._append();
-			const element = this._getElement();
-			if (this._config.isAnimated) reflow(element);
-			element.classList.add(CLASS_NAME_SHOW$6);
-			this._emulateAnimation(() => {
-				execute(callback);
-			});
-		}
-		hide(callback) {
-			if (!this._config.isVisible) {
-				execute(callback);
-				return;
-			}
-			this._getElement().classList.remove(CLASS_NAME_SHOW$6);
-			this._emulateAnimation(() => {
-				this.dispose();
-				execute(callback);
-			});
-		}
-		dispose() {
-			if (!this._isAppended) return;
-			EventHandler.off(this._element, EVENT_MOUSEDOWN);
-			this._element.remove();
-			this._isAppended = false;
-		}
-		_getElement() {
-			if (!this._element) {
-				const backdrop = document.createElement("div");
-				backdrop.className = this._config.className;
-				if (this._config.isAnimated) backdrop.classList.add(CLASS_NAME_FADE$4);
-				this._element = backdrop;
-			}
-			return this._element;
-		}
-		_configAfterMerge(config) {
-			config.rootElement = getElement(config.rootElement);
-			return config;
-		}
-		_append() {
-			if (this._isAppended) return;
-			const element = this._getElement();
-			this._config.rootElement.append(element);
-			EventHandler.on(element, EVENT_MOUSEDOWN, () => {
-				execute(this._config.clickCallback);
-			});
-			this._isAppended = true;
-		}
-		_emulateAnimation(callback) {
-			executeAfterTransition(callback, this._getElement(), this._config.isAnimated);
-		}
-	};
-	// js/src/bootstrap/util/focustrap.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap util/focustrap.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var NAME$15 = "focustrap";
-	var EVENT_KEY$9 = `.bs.focustrap`;
-	var EVENT_FOCUSIN$2 = `focusin${EVENT_KEY$9}`;
-	var EVENT_KEYDOWN_TAB = `keydown.tab${EVENT_KEY$9}`;
-	var TAB_KEY = "Tab";
-	var TAB_NAV_FORWARD = "forward";
-	var TAB_NAV_BACKWARD = "backward";
-	var Default$14 = {
-		autofocus: true,
-		trapElement: null
-	};
-	var DefaultType$14 = {
-		autofocus: "boolean",
-		trapElement: "element"
-	};
-	var FocusTrap = class extends Config {
-		constructor(config) {
-			super();
-			this._config = this._getConfig(config);
-			this._isActive = false;
-			this._lastTabNavDirection = null;
-		}
-		static get Default() {
-			return Default$14;
-		}
-		static get DefaultType() {
-			return DefaultType$14;
-		}
-		static get NAME() {
-			return NAME$15;
-		}
-		activate() {
-			if (this._isActive) return;
-			if (this._config.autofocus) this._config.trapElement.focus();
-			EventHandler.off(document, EVENT_KEY$9);
-			EventHandler.on(document, EVENT_FOCUSIN$2, (event) => this._handleFocusin(event));
-			EventHandler.on(document, EVENT_KEYDOWN_TAB, (event) => this._handleKeydown(event));
-			this._isActive = true;
-		}
-		deactivate() {
-			if (!this._isActive) return;
-			this._isActive = false;
-			EventHandler.off(document, EVENT_KEY$9);
-		}
-		_handleFocusin(event) {
-			const { trapElement } = this._config;
-			if (!trapElement || event.target === document || event.target === trapElement || trapElement.contains(event.target)) return;
-			const elements = SelectorEngine.focusableChildren(trapElement);
-			if (elements.length === 0) trapElement.focus();
-			else if (this._lastTabNavDirection === TAB_NAV_BACKWARD) elements[elements.length - 1].focus();
-			else elements[0].focus();
-		}
-		_handleKeydown(event) {
-			if (event.key !== TAB_KEY) return;
-			this._lastTabNavDirection = event.shiftKey ? TAB_NAV_BACKWARD : TAB_NAV_FORWARD;
-		}
-	};
-	// js/src/bootstrap/util/scrollbar.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap util/scrollbar.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	var SELECTOR_FIXED_CONTENT = ".fixed-top, .fixed-bottom, .is-fixed, .sticky-top";
-	var SELECTOR_STICKY_CONTENT = ".sticky-top";
-	var PROPERTY_PADDING = "padding-right";
-	var PROPERTY_MARGIN = "margin-right";
-	var ScrollBarHelper = class {
-		constructor() {
-			this._element = document.body;
-		}
-		getWidth() {
-			const documentWidth = document.documentElement.clientWidth;
-			return Math.abs(window.innerWidth - documentWidth);
-		}
-		hide() {
-			const width = this.getWidth();
-			this._disableOverFlow();
-			this._setElementAttributes(this._element, PROPERTY_PADDING, (calculatedValue) => calculatedValue + width);
-			this._setElementAttributes(SELECTOR_FIXED_CONTENT, PROPERTY_PADDING, (calculatedValue) => calculatedValue + width);
-			this._setElementAttributes(SELECTOR_STICKY_CONTENT, PROPERTY_MARGIN, (calculatedValue) => calculatedValue - width);
-		}
-		reset() {
-			this._resetElementAttributes(this._element, "overflow");
-			this._resetElementAttributes(this._element, PROPERTY_PADDING);
-			this._resetElementAttributes(SELECTOR_FIXED_CONTENT, PROPERTY_PADDING);
-			this._resetElementAttributes(SELECTOR_STICKY_CONTENT, PROPERTY_MARGIN);
-		}
-		isOverflowing() {
-			return this.getWidth() > 0;
-		}
-		_disableOverFlow() {
-			this._saveInitialAttribute(this._element, "overflow");
-			this._element.style.overflow = "hidden";
-		}
-		_setElementAttributes(selector, styleProperty, callback) {
-			const scrollbarWidth = this.getWidth();
-			const manipulationCallBack = (element) => {
-				if (element !== this._element && window.innerWidth > element.clientWidth + scrollbarWidth) return;
-				this._saveInitialAttribute(element, styleProperty);
-				const calculatedValue = window.getComputedStyle(element).getPropertyValue(styleProperty);
-				element.style.setProperty(styleProperty, `${callback(Number.parseFloat(calculatedValue))}px`);
-			};
-			this._applyManipulationCallback(selector, manipulationCallBack);
-		}
-		_saveInitialAttribute(element, styleProperty) {
-			const actualValue = element.style.getPropertyValue(styleProperty);
-			if (actualValue) Manipulator.setDataAttribute(element, styleProperty, actualValue);
-		}
-		_resetElementAttributes(selector, styleProperty) {
-			const manipulationCallBack = (element) => {
-				const value = Manipulator.getDataAttribute(element, styleProperty);
-				if (value === null) {
-					element.style.removeProperty(styleProperty);
-					return;
-				}
-				Manipulator.removeDataAttribute(element, styleProperty);
-				element.style.setProperty(styleProperty, String(value));
-			};
-			this._applyManipulationCallback(selector, manipulationCallBack);
-		}
-		_applyManipulationCallback(selector, callBack) {
-			if (isElement$1(selector)) {
-				callBack(selector);
-				return;
-			}
-			for (const sel of SelectorEngine.find(selector, this._element)) callBack(sel);
-		}
-	};
-	// js/src/bootstrap/modal.ts
-	/**
-	* --------------------------------------------------------------------------
-	* Bootstrap modal.ts
-	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
-	* --------------------------------------------------------------------------
-	*/
-	/**
-	* Constants
-	*/
-	var NAME$14 = "modal";
-	var EVENT_KEY$8 = `.bs.modal`;
-	var DATA_API_KEY$2 = ".data-api";
-	var ESCAPE_KEY$1 = "Escape";
-	var EVENT_HIDE$4 = `hide${EVENT_KEY$8}`;
-	var EVENT_HIDE_PREVENTED$1 = `hidePrevented${EVENT_KEY$8}`;
-	var EVENT_HIDDEN$4 = `hidden${EVENT_KEY$8}`;
-	var EVENT_SHOW$4 = `show${EVENT_KEY$8}`;
-	var EVENT_SHOWN$4 = `shown${EVENT_KEY$8}`;
-	var EVENT_RESIZE$2 = `resize${EVENT_KEY$8}`;
-	var EVENT_CLICK_DISMISS = `click.dismiss${EVENT_KEY$8}`;
-	var EVENT_MOUSEDOWN_DISMISS = `mousedown.dismiss${EVENT_KEY$8}`;
-	var EVENT_KEYDOWN_DISMISS$1 = `keydown.dismiss${EVENT_KEY$8}`;
-	var EVENT_CLICK_DATA_API$2 = `click${EVENT_KEY$8}${DATA_API_KEY$2}`;
-	var CLASS_NAME_OPEN = "modal-open";
-	var CLASS_NAME_FADE$3 = "fade";
-	var CLASS_NAME_SHOW$5 = "show";
-	var CLASS_NAME_STATIC = "modal-static";
-	var OPEN_SELECTOR$1 = ".modal.show";
-	var SELECTOR_DIALOG = ".modal-dialog";
-	var SELECTOR_MODAL_BODY = ".modal-body";
-	var SELECTOR_DATA_TOGGLE$7 = "[data-bs-toggle=\"modal\"], [data-tblr-toggle=\"modal\"]";
-	var Default$13 = {
-		backdrop: true,
-		focus: true,
-		keyboard: true
-	};
-	var DefaultType$13 = {
-		backdrop: "(boolean|string)",
-		focus: "boolean",
-		keyboard: "boolean"
-	};
-	/**
-	* Class definition
-	*/
-	var Modal = class Modal extends BaseComponent {
-		constructor(element, config) {
-			super(element, config);
-			this._dialog = SelectorEngine.findOne(SELECTOR_DIALOG, this._element);
-			this._backdrop = this._initializeBackDrop();
-			this._focustrap = this._initializeFocusTrap();
-			this._isShown = false;
-			this._isTransitioning = false;
-			this._returnFocusTarget = null;
-			this._scrollBar = new ScrollBarHelper();
-			this._addEventListeners();
-		}
-		static get Default() {
-			return Default$13;
-		}
-		static get DefaultType() {
-			return DefaultType$13;
-		}
-		static get NAME() {
-			return NAME$14;
-		}
-		toggle(relatedTarget) {
-			return this._isShown ? this.hide() : this.show(relatedTarget);
-		}
-		show(relatedTarget) {
-			if (this._isShown || this._isTransitioning) return;
-			if (EventHandler.trigger(this._element, EVENT_SHOW$4, { relatedTarget })?.defaultPrevented) return;
-			this._returnFocusTarget = getFocusReturnTarget(relatedTarget, this._element);
-			this._isShown = true;
-			this._isTransitioning = true;
-			this._scrollBar.hide();
-			document.body.classList.add(CLASS_NAME_OPEN);
-			this._adjustDialog();
-			this._backdrop.show(() => this._showElement(relatedTarget));
-		}
-		hide() {
-			if (!this._isShown || this._isTransitioning) return;
-			if (EventHandler.trigger(this._element, EVENT_HIDE$4)?.defaultPrevented) return;
-			this._isShown = false;
-			this._isTransitioning = true;
-			this._focustrap.deactivate();
-			this._element.classList.remove(CLASS_NAME_SHOW$5);
-			const returnFocusTarget = this._returnFocusTarget;
-			this._returnFocusTarget = null;
-			this._queueCallback(() => this._hideModal(returnFocusTarget), this._element, this._isAnimated());
-		}
-		dispose() {
-			EventHandler.off(window, EVENT_KEY$8);
-			EventHandler.off(this._dialog, EVENT_KEY$8);
-			this._backdrop.dispose();
-			this._focustrap.deactivate();
-			super.dispose();
-		}
-		handleUpdate() {
-			this._adjustDialog();
-		}
-		_initializeBackDrop() {
-			return new Backdrop({
-				isVisible: Boolean(this._config.backdrop),
-				isAnimated: this._isAnimated()
-			});
-		}
-		_initializeFocusTrap() {
-			return new FocusTrap({ trapElement: this._element });
-		}
-		_showElement(relatedTarget) {
-			if (!document.body.contains(this._element)) document.body.append(this._element);
-			this._element.style.display = "block";
-			this._element.removeAttribute("aria-hidden");
-			this._element.setAttribute("aria-modal", "true");
-			this._element.setAttribute("role", "dialog");
-			this._element.scrollTop = 0;
-			const modalBody = this._dialog ? SelectorEngine.findOne(SELECTOR_MODAL_BODY, this._dialog) : null;
-			if (modalBody) modalBody.scrollTop = 0;
-			reflow(this._element);
-			this._element.classList.add(CLASS_NAME_SHOW$5);
-			const transitionComplete = () => {
-				if (this._config.focus) this._focustrap.activate();
-				this._isTransitioning = false;
-				EventHandler.trigger(this._element, EVENT_SHOWN$4, { relatedTarget });
-			};
-			this._queueCallback(transitionComplete, this._dialog, this._isAnimated());
-		}
-		_addEventListeners() {
-			EventHandler.on(this._element, EVENT_KEYDOWN_DISMISS$1, (event) => {
-				if (event.key !== ESCAPE_KEY$1) return;
-				if (this._config.keyboard) {
-					this.hide();
-					return;
-				}
-				this._triggerBackdropTransition();
-			});
-			EventHandler.on(window, EVENT_RESIZE$2, () => {
-				if (this._isShown && !this._isTransitioning) this._adjustDialog();
-			});
-			EventHandler.on(this._element, EVENT_MOUSEDOWN_DISMISS, (event) => {
-				EventHandler.one(this._element, EVENT_CLICK_DISMISS, (event2) => {
-					if (this._element !== event.target || this._element !== event2.target) return;
-					if (this._config.backdrop === "static") {
-						this._triggerBackdropTransition();
-						return;
-					}
-					if (this._config.backdrop) this.hide();
-				});
-			});
-		}
-		_hideModal(returnFocusTarget) {
-			this._element.style.display = "none";
-			this._element.setAttribute("aria-hidden", "true");
-			this._element.removeAttribute("aria-modal");
-			this._element.removeAttribute("role");
-			this._isTransitioning = false;
-			this._backdrop.hide(() => {
-				document.body.classList.remove(CLASS_NAME_OPEN);
-				this._resetAdjustments();
-				this._scrollBar.reset();
-				const element = this._element;
-				EventHandler.trigger(element, EVENT_HIDDEN$4);
-				if (!Modal.getInstance(element)?._isShown) restoreFocus(returnFocusTarget, element);
-			});
-		}
-		_isAnimated() {
-			return this._element.classList.contains(CLASS_NAME_FADE$3);
-		}
-		_triggerBackdropTransition() {
-			if (EventHandler.trigger(this._element, EVENT_HIDE_PREVENTED$1)?.defaultPrevented) return;
-			const isModalOverflowing = this._element.scrollHeight > document.documentElement.clientHeight;
-			const initialOverflowY = this._element.style.overflowY;
-			if (initialOverflowY === "hidden" || this._element.classList.contains(CLASS_NAME_STATIC)) return;
-			if (!isModalOverflowing) this._element.style.overflowY = "hidden";
-			this._element.classList.add(CLASS_NAME_STATIC);
-			this._queueCallback(() => {
-				this._element.classList.remove(CLASS_NAME_STATIC);
-				this._queueCallback(() => {
-					this._element.style.overflowY = initialOverflowY;
-				}, this._dialog);
-			}, this._dialog);
-			this._element.focus();
-		}
-		_adjustDialog() {
-			const isModalOverflowing = this._element.scrollHeight > document.documentElement.clientHeight;
-			const scrollbarWidth = this._scrollBar.getWidth();
-			const isBodyOverflowing = scrollbarWidth > 0;
-			if (isBodyOverflowing && !isModalOverflowing) {
-				const property = isRTL() ? "paddingLeft" : "paddingRight";
-				this._element.style[property] = `${scrollbarWidth}px`;
-			}
-			if (!isBodyOverflowing && isModalOverflowing) {
-				const property = isRTL() ? "paddingRight" : "paddingLeft";
-				this._element.style[property] = `${scrollbarWidth}px`;
-			}
-		}
-		_resetAdjustments() {
-			this._element.style.paddingLeft = "";
-			this._element.style.paddingRight = "";
-		}
-		static jQueryInterface(config, relatedTarget) {
-			return this.each(function() {
-				const data = Modal.getOrCreateInstance(this, config);
-				if (typeof config !== "string") return;
-				if (typeof data[config] === "undefined") throw new TypeError(`No method named "${config}"`);
-				data[config](relatedTarget);
-			});
-		}
-	};
-	/**
-	* Data API implementation
-	*/
-	EventHandler.on(document, EVENT_CLICK_DATA_API$2, SELECTOR_DATA_TOGGLE$7, function(event) {
-		const target = SelectorEngine.getElementFromSelector(this);
-		if (["A", "AREA"].includes(this.tagName)) event.preventDefault();
-		if (!target) return;
-		const alreadyOpen = SelectorEngine.findOne(OPEN_SELECTOR$1);
-		if (alreadyOpen) Modal.getInstance(alreadyOpen).hide();
-		Modal.getOrCreateInstance(target).toggle(this);
-	});
-	enableDismissTrigger(Modal);
-	defineJQueryPlugin(Modal);
 	// js/src/bootstrap/util/sanitizer.ts
 	var ARIA_ATTRIBUTE_PATTERN = /^aria-[\w-]*$/i;
 	var DefaultAllowlist = {
@@ -4691,6 +2494,4204 @@
 		}
 		return createdDocument.body.innerHTML;
 	}
+	// js/src/combobox.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap combobox.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$31 = "combobox";
+	var EVENT_KEY$22 = `.bs.combobox`;
+	var DATA_API_KEY$7 = ".data-api";
+	var ESCAPE_KEY$4 = "Escape";
+	var TAB_KEY$2 = "Tab";
+	var ARROW_UP_KEY$2 = "ArrowUp";
+	var ARROW_DOWN_KEY$2 = "ArrowDown";
+	var HOME_KEY$1 = "Home";
+	var END_KEY$1 = "End";
+	var ENTER_KEY = "Enter";
+	var SPACE_KEY = " ";
+	var BACKSPACE_KEY = "Backspace";
+	var EVENT_CHANGE$5 = `change${EVENT_KEY$22}`;
+	var EVENT_SHOW$8 = `show${EVENT_KEY$22}`;
+	var EVENT_SHOWN$8 = `shown${EVENT_KEY$22}`;
+	var EVENT_HIDE$8 = `hide${EVENT_KEY$22}`;
+	var EVENT_HIDDEN$8 = `hidden${EVENT_KEY$22}`;
+	var EVENT_CLICK$5 = `click${EVENT_KEY$22}`;
+	var EVENT_KEYDOWN$3 = `keydown${EVENT_KEY$22}`;
+	var EVENT_FOCUSIN$4 = `focusin${EVENT_KEY$22}`;
+	var EVENT_CLICK_DATA_API$9 = `click${EVENT_KEY$22}${DATA_API_KEY$7}`;
+	var EVENT_CLICK_OUTSIDE = `click${EVENT_KEY$22}.outside`;
+	var EVENT_KEYUP_OUTSIDE = `keyup${EVENT_KEY$22}.outside`;
+	var CLASS_NAME_SHOW$10 = "show";
+	var CLASS_NAME_SELECTED = "selected";
+	var CLASS_NAME_FOCUS = "focus";
+	var CLASS_NAME_PLACEHOLDER = "combobox-placeholder";
+	var CLASS_NAME_TAGS = "combobox-tags";
+	var CLASS_NAME_HAS_TAGS = "combobox-has-tags";
+	var CLASS_NAME_HAS_INDICATOR = "combobox-has-indicator";
+	var CLASS_NAME_TAGS_WRAP = "combobox-tags-wrap";
+	var CLASS_NAME_TAG_MORE = "combobox-tag-more";
+	var CLASS_NAME_HIDDEN$1 = "d-none";
+	var CLASS_NAMES_STATE = [
+		"is-valid",
+		"is-invalid",
+		"is-valid-lite",
+		"is-invalid-lite"
+	];
+	var DISALLOWED_ATTRIBUTES$1 = [
+		"allowList",
+		"sanitize",
+		"sanitizeFn"
+	];
+	var SELECTOR_DATA_TOGGLE$18 = ":is([data-bs-toggle=\"combobox\"], [data-tblr-toggle=\"combobox\"])";
+	var SELECTOR_MENU$2 = ".dropdown-menu";
+	var SELECTOR_ITEM$1 = ".dropdown-item:is([data-bs-value], [data-tblr-value])";
+	var SELECTOR_VISIBLE_ITEMS$1 = `${SELECTOR_ITEM$1}:not(.disabled):not(:disabled)`;
+	var SELECTOR_ITEM_LABEL = ".dropdown-item-label, .dropdown-item-content > span:first-child";
+	var SELECTOR_ITEM_INDICATOR = ".dropdown-item-indicator";
+	var SELECTOR_VALUE = ".combobox-value";
+	var SELECTOR_SEARCH_INPUT = ".combobox-search-input";
+	var SELECTOR_NO_RESULTS = ".combobox-no-results";
+	var CHECK_ICON = "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"dropdown-item-check icon\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12l5 5l10 -10\" /></svg>";
+	var getItemAttribute = (item, name) => item.getAttribute(`data-tblr-${name}`) ?? item.getAttribute(`data-bs-${name}`);
+	var getItemValue = (item) => getItemAttribute(item, "value") ?? void 0;
+	var uidCounter = 0;
+	var nextUid = () => {
+		let uid;
+		do
+			uid = `${NAME$31}-${++uidCounter}`;
+		while (document.getElementById(`${uid}-list`));
+		return uid;
+	};
+	var Default$28 = {
+		allowList: {
+			...DefaultIconAllowlist,
+			...DefaultAllowlist,
+			span: ["style"]
+		},
+		boundary: "clippingParents",
+		container: null,
+		maxItems: null,
+		multiple: false,
+		name: null,
+		noResultsText: "No results found",
+		offset: [0, 2],
+		placeholder: "",
+		placement: null,
+		sanitize: true,
+		sanitizeFn: null,
+		search: null,
+		searchNormalize: false,
+		searchPlaceholder: "Search…",
+		tagsOverflow: "count"
+	};
+	var DefaultType$28 = {
+		allowList: "object",
+		boundary: "(string|element)",
+		container: "(string|element|null)",
+		maxItems: "(number|null)",
+		multiple: "boolean",
+		name: "(string|null)",
+		noResultsText: "string",
+		offset: "(array|string)",
+		placeholder: "string",
+		placement: "(string|null)",
+		sanitize: "boolean",
+		sanitizeFn: "(null|function)",
+		search: "(boolean|null)",
+		searchNormalize: "boolean",
+		searchPlaceholder: "string",
+		tagsOverflow: "string"
+	};
+	/**
+	* Class definition
+	*
+	* Two modes share one implementation. On a `<button>` the items are written in
+	* the markup; on a `<select>` the toggle and the menu are built from its
+	* `<option>`s and the select stays in the DOM as the real form field.
+	*/
+	var Combobox = class extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._onNativeChange = () => {
+				if (!this._isSyncing) this._syncInitialSelection();
+			};
+			this._onFormReset = () => {
+				setTimeout(() => {
+					if (this._select) {
+						this._clearDefaultSelection();
+						this._syncInitialSelection();
+					}
+				});
+			};
+			this._onNativeFocus = () => {
+				this._toggle.focus();
+			};
+			this._onSearchInput = () => {
+				this._filterItems(this._searchInput.value);
+			};
+			this._onOutsideClick = (event) => {
+				const path = event.composedPath();
+				if (!path.includes(this._toggle) && !path.includes(this._menu)) this.hide();
+			};
+			this._onOutsideKeyup = (event) => {
+				if (event.key === TAB_KEY$2 && !this._menu.contains(document.activeElement) && document.activeElement !== this._toggle) this.hide();
+			};
+			this._select = this._element instanceof HTMLSelectElement ? this._element : null;
+			this._form = this._select?.form ?? null;
+			this._clearsDefault = false;
+			this._highlighted = null;
+			this._uid = nextUid();
+			this._optionByItem = /* @__PURE__ */ new Map();
+			this._hiddenInput = null;
+			this._popper = null;
+			this._isSyncing = false;
+			this._resizeObserver = null;
+			if (this._select) {
+				this._toggle = this._createToggle(this._select);
+				this._valueDisplay = SelectorEngine.findOne(SELECTOR_VALUE, this._toggle);
+				this._menu = document.createElement("div");
+				this._menu.className = "dropdown-menu";
+				this._list = this._createList();
+				this._noResults = null;
+				this._searchInput = null;
+				this._buildMenu();
+				this._select.after(this._toggle);
+				this._toggle.after(this._menu);
+			} else {
+				this._toggle = this._element;
+				this._menu = SelectorEngine.next(this._toggle, SELECTOR_MENU$2)[0] || SelectorEngine.findOne(SELECTOR_MENU$2, this._toggle.parentNode);
+				this._valueDisplay = SelectorEngine.findOne(SELECTOR_VALUE, this._toggle);
+				this._searchInput = SelectorEngine.findOne(SELECTOR_SEARCH_INPUT, this._menu);
+				this._noResults = SelectorEngine.findOne(SELECTOR_NO_RESULTS, this._menu);
+				this._list = this._createList();
+				this._createHiddenInput();
+			}
+			this._menu.classList.add("combobox-menu");
+			(this._config.container ? getElement(this._config.container) : null)?.append(this._menu);
+			this._setAriaAttributes();
+			this._syncInitialSelection();
+			this._addEventListeners();
+		}
+		static get Default() {
+			return Default$28;
+		}
+		static get DefaultType() {
+			return DefaultType$28;
+		}
+		static get NAME() {
+			return NAME$31;
+		}
+		toggle() {
+			if (this._isShown()) this.hide();
+			else this.show();
+		}
+		show() {
+			if (isDisabled(this._toggle) || this._isShown()) return;
+			if (EventHandler.trigger(this._element, EVENT_SHOW$8)?.defaultPrevented) return;
+			this._menu.style.minWidth = "";
+			this._menu.style.minWidth = `${Math.max(Number.parseFloat(getComputedStyle(this._menu).minWidth) || 0, this._toggle.offsetWidth)}px`;
+			this._popper = createPopper(this._toggle, this._menu, this._getPopperConfig());
+			this._menu.classList.add(CLASS_NAME_SHOW$10);
+			this._toggle.classList.add(CLASS_NAME_SHOW$10);
+			this._toggle.setAttribute("aria-expanded", "true");
+			if (this._searchInput) {
+				this._searchInput.value = "";
+				this._filterItems("");
+				this._searchInput.focus();
+			}
+			this._scrollToSelected();
+			this._addOutsideListeners();
+			EventHandler.trigger(this._element, EVENT_SHOWN$8);
+		}
+		hide() {
+			if (!this._isShown()) return;
+			if (EventHandler.trigger(this._element, EVENT_HIDE$8)?.defaultPrevented) return;
+			this._popper?.destroy();
+			this._popper = null;
+			this._highlight(null);
+			this._menu.classList.remove(CLASS_NAME_SHOW$10);
+			this._toggle.classList.remove(CLASS_NAME_SHOW$10);
+			this._toggle.setAttribute("aria-expanded", "false");
+			this._removeOutsideListeners();
+			EventHandler.trigger(this._element, EVENT_HIDDEN$8);
+		}
+		update() {
+			this._popper?.update();
+		}
+		sync() {
+			this._syncInitialSelection();
+		}
+		refresh() {
+			if (!this._select) return;
+			this._buildMenu();
+			this._syncInitialSelection();
+			this._filterItems(this._searchInput?.value ?? "");
+		}
+		dispose() {
+			this._popper?.destroy();
+			this._highlight(null);
+			this._menu.classList.remove(CLASS_NAME_SHOW$10);
+			this._toggle.classList.remove(CLASS_NAME_SHOW$10);
+			this._toggle.setAttribute("aria-expanded", "false");
+			this._removeOutsideListeners();
+			this._hiddenInput?.remove();
+			this._hiddenInput = null;
+			EventHandler.off(this._menu, EVENT_KEY$22);
+			EventHandler.off(this._toggle, EVENT_KEY$22);
+			this._searchInput?.removeEventListener("input", this._onSearchInput);
+			this._resizeObserver?.disconnect();
+			if (this._select) {
+				this._select.removeEventListener("change", this._onNativeChange);
+				this._select.removeEventListener("focus", this._onNativeFocus);
+				this._form?.removeEventListener("reset", this._onFormReset);
+				this._select.classList.remove("combobox-native");
+				this._select.removeAttribute("aria-hidden");
+				this._select.removeAttribute("tabindex");
+				this._toggle.remove();
+				this._menu.remove();
+			} else if (this._config.container) {
+				this._menu.remove();
+				this._toggle.after(this._menu);
+			}
+			super.dispose();
+		}
+		_getConfig(config) {
+			const merged = this._mergeConfigObj(config, this._element);
+			for (const name of DISALLOWED_ATTRIBUTES$1) merged[name] = config?.[name] ?? Default$28[name];
+			this._typeCheckConfig(merged);
+			return merged;
+		}
+		_scrollToSelected() {
+			const [selected] = this._getSelectedItems();
+			if (selected && this._list.scrollHeight > this._list.clientHeight) this._list.scrollTop = Math.max(0, selected.offsetTop - (this._list.clientHeight - selected.offsetHeight) / 2);
+		}
+		_createList() {
+			const existing = SelectorEngine.findOne(".combobox-list", this._menu);
+			if (existing) return existing;
+			const list = Object.assign(document.createElement("div"), { className: "combobox-list" });
+			const search = this._searchInput?.closest(".combobox-search");
+			for (const child of Array.from(this._menu.children)) if (child !== search && child !== this._noResults) list.append(child);
+			this._menu.insertBefore(list, this._noResults);
+			return list;
+		}
+		_isShown() {
+			return this._menu.classList.contains(CLASS_NAME_SHOW$10);
+		}
+		_isMultipleTags() {
+			return this._select !== null && this._config.multiple;
+		}
+		_getPopperConfig() {
+			const { boundary, container, offset, placement } = this._config;
+			return {
+				placement: placement || (isRTL() ? "bottom-end" : "bottom-start"),
+				strategy: container ? "fixed" : "absolute",
+				modifiers: [{
+					name: "preventOverflow",
+					options: { boundary }
+				}, {
+					name: "offset",
+					options: { offset: typeof offset === "string" ? offset.split(",").map((value) => Number.parseInt(value, 10)) : offset }
+				}]
+			};
+		}
+		_createToggle(select) {
+			const multiple = select.multiple;
+			const toggle = document.createElement("button");
+			toggle.type = "button";
+			toggle.className = `${select.className} form-select combobox-toggle`;
+			toggle.append(Object.assign(document.createElement("span"), { className: "combobox-value" }));
+			if (select.disabled) toggle.disabled = true;
+			const label = select.id ? document.querySelector(`label[for="${CSS.escape(select.id)}"]`) : null;
+			if (label) {
+				label.id ||= `${select.id}-label`;
+				toggle.setAttribute("aria-labelledby", label.id);
+			} else if (select.hasAttribute("aria-label")) toggle.setAttribute("aria-label", select.getAttribute("aria-label"));
+			select.classList.add("combobox-native");
+			select.tabIndex = -1;
+			select.setAttribute("aria-hidden", "true");
+			const emptyOption = Array.from(select.options).find((option) => option.value === "");
+			this._config.multiple = multiple;
+			this._config.placeholder ||= select.dataset.placeholder || "";
+			this._clearsDefault = this._config.placeholder !== "" && !multiple;
+			this._clearDefaultSelection();
+			this._config.placeholder ||= emptyOption?.textContent?.trim() || "";
+			return toggle;
+		}
+		_clearDefaultSelection() {
+			const select = this._select;
+			const options = Array.from(select.options);
+			if (!this._clearsDefault || options.some((option) => option.defaultSelected)) return;
+			const first = options.findIndex((option) => !option.disabled && !option.parentElement?.disabled);
+			if (select.selectedIndex === first) select.selectedIndex = -1;
+		}
+		_buildMenu() {
+			const select = this._select;
+			for (const element of SelectorEngine.find(`${SELECTOR_ITEM$1}, .dropdown-header`, this._list)) element.remove();
+			this._optionByItem.clear();
+			for (const child of Array.from(select.children)) if (child instanceof HTMLOptGroupElement) {
+				this._list.append(Object.assign(document.createElement("div"), {
+					className: "dropdown-header",
+					textContent: child.label
+				}));
+				for (const option of Array.from(child.children)) this._appendOption(option, child.disabled);
+			} else if (child instanceof HTMLOptionElement) this._appendOption(child, false);
+			if (!this._searchInput && this._config.search !== false) this._createSearch();
+		}
+		_appendOption(option, groupDisabled) {
+			if (option.value === "") return;
+			const item = document.createElement("button");
+			item.type = "button";
+			item.className = "dropdown-item";
+			item.dataset.bsValue = option.value;
+			item.disabled = option.disabled || groupDisabled;
+			const custom = option.dataset.customProperties;
+			if (custom) {
+				const indicator = document.createElement("span");
+				indicator.className = "dropdown-item-indicator";
+				indicator.innerHTML = this._sanitize(custom);
+				item.append(indicator);
+			}
+			if (option.dataset.display) item.dataset.bsDisplay = option.dataset.display;
+			item.append(Object.assign(document.createElement("span"), {
+				className: "dropdown-item-label",
+				textContent: option.textContent
+			}));
+			if (option.dataset.hint) item.append(Object.assign(document.createElement("span"), {
+				className: "dropdown-item-hint",
+				textContent: option.dataset.hint
+			}));
+			item.insertAdjacentHTML("beforeend", CHECK_ICON);
+			this._list.append(item);
+			this._optionByItem.set(item, option);
+		}
+		_sanitize(html) {
+			const { allowList, sanitize, sanitizeFn } = this._config;
+			return sanitize ? sanitizeHtml(html, allowList, sanitizeFn ?? void 0) : html;
+		}
+		_createSearch() {
+			const wrapper = Object.assign(document.createElement("div"), { className: "combobox-search" });
+			const input = Object.assign(document.createElement("input"), {
+				type: "text",
+				className: "form-control form-control-sm combobox-search-input",
+				placeholder: this._config.searchPlaceholder,
+				autocomplete: "off"
+			});
+			input.setAttribute("aria-label", this._config.searchPlaceholder);
+			wrapper.append(input);
+			this._menu.prepend(wrapper);
+			this._noResults = Object.assign(document.createElement("div"), {
+				className: `combobox-no-results ${CLASS_NAME_HIDDEN$1}`,
+				textContent: this._config.noResultsText
+			});
+			this._menu.append(this._noResults);
+			this._searchInput = input;
+			input.addEventListener("input", this._onSearchInput);
+		}
+		_setAriaAttributes() {
+			const toggle = this._toggle;
+			const list = this._list;
+			list.id ||= `${this._uid}-list`;
+			list.setAttribute("role", "listbox");
+			this._menu.removeAttribute("role");
+			toggle.setAttribute("role", "combobox");
+			toggle.setAttribute("aria-haspopup", "listbox");
+			toggle.setAttribute("aria-expanded", String(this._isShown()));
+			toggle.setAttribute("aria-controls", list.id);
+			for (const name of ["aria-labelledby", "aria-label"]) {
+				const value = toggle.getAttribute(name);
+				if (value) list.setAttribute(name, value);
+			}
+			if (this._config.multiple) list.setAttribute("aria-multiselectable", "true");
+			if (this._select) {
+				this._toggleAttribute(toggle, "aria-required", this._select.required);
+				this._toggleAttribute(toggle, "aria-invalid", this._select.matches(".is-invalid, .is-invalid-lite"));
+			}
+			if (this._searchInput) {
+				this._searchInput.setAttribute("role", "combobox");
+				this._searchInput.setAttribute("aria-expanded", "true");
+				this._searchInput.setAttribute("aria-controls", list.id);
+				this._searchInput.setAttribute("aria-autocomplete", "list");
+			}
+			this._noResults?.setAttribute("role", "status");
+			let header = null;
+			for (const [index, element] of SelectorEngine.find(`.dropdown-header, ${SELECTOR_ITEM$1}`, list).entries()) {
+				if (element.matches(".dropdown-header")) {
+					element.id ||= `${this._uid}-group-${index}`;
+					element.setAttribute("role", "presentation");
+					header = element;
+					continue;
+				}
+				element.id ||= `${this._uid}-option-${index}`;
+				element.setAttribute("role", "option");
+				if (!element.hasAttribute("aria-selected")) element.setAttribute("aria-selected", String(element.classList.contains(CLASS_NAME_SELECTED)));
+				if (element.hasAttribute("disabled")) element.setAttribute("aria-disabled", "true");
+				if (header) element.setAttribute("aria-describedby", header.id);
+			}
+		}
+		_toggleAttribute(element, name, on) {
+			if (on) element.setAttribute(name, "true");
+			else element.removeAttribute(name);
+		}
+		_createHiddenInput() {
+			const { name } = this._config;
+			if (!name) return;
+			this._hiddenInput = document.createElement("input");
+			this._hiddenInput.type = "hidden";
+			this._hiddenInput.name = name;
+			this._toggle.before(this._hiddenInput);
+		}
+		_syncInitialSelection() {
+			if (this._select) {
+				for (const [item, option] of this._optionByItem) {
+					const selected = option.selected && option.value !== "";
+					item.classList.toggle(CLASS_NAME_SELECTED, selected);
+					item.setAttribute("aria-selected", String(selected));
+				}
+				this._setAriaAttributes();
+				this._toggle.disabled = this._select.disabled;
+				for (const className of CLASS_NAMES_STATE) this._toggle.classList.toggle(className, this._select.classList.contains(className));
+			}
+			this._updateToggleText();
+			this._updateHiddenInput();
+		}
+		_addEventListeners() {
+			EventHandler.on(this._menu, EVENT_CLICK$5, SELECTOR_ITEM$1, (event) => {
+				const item = event.delegateTarget;
+				if (isDisabled(item)) return;
+				event.preventDefault();
+				this._selectItem(item);
+			});
+			EventHandler.on(this._toggle, EVENT_KEYDOWN$3, (event) => this._handleToggleKeydown(event));
+			EventHandler.on(this._menu, EVENT_KEYDOWN$3, (event) => this._handleMenuKeydown(event));
+			EventHandler.on(this._menu, EVENT_FOCUSIN$4, SELECTOR_ITEM$1, () => this._highlight(null));
+			this._searchInput?.addEventListener("input", this._onSearchInput);
+			if (this._config.multiple && typeof ResizeObserver !== "undefined") {
+				this._resizeObserver = new ResizeObserver(() => this._layoutValue());
+				this._resizeObserver.observe(this._valueDisplay);
+			}
+			if (this._select) {
+				this._select.addEventListener("change", this._onNativeChange);
+				this._select.addEventListener("focus", this._onNativeFocus);
+				this._form?.addEventListener("reset", this._onFormReset);
+				EventHandler.on(this._toggle, EVENT_CLICK$5, () => this.toggle());
+			}
+		}
+		_addOutsideListeners() {
+			EventHandler.on(document, EVENT_CLICK_OUTSIDE, this._onOutsideClick);
+			EventHandler.on(document, EVENT_KEYUP_OUTSIDE, this._onOutsideKeyup);
+		}
+		_removeOutsideListeners() {
+			EventHandler.off(document, EVENT_CLICK_OUTSIDE, this._onOutsideClick);
+			EventHandler.off(document, EVENT_KEYUP_OUTSIDE, this._onOutsideKeyup);
+		}
+		_selectItem(item) {
+			const { maxItems, multiple } = this._config;
+			if (multiple) {
+				const selected = !item.classList.contains(CLASS_NAME_SELECTED);
+				if (selected && maxItems !== null && this._getSelectedItems().length >= maxItems) return;
+				item.classList.toggle(CLASS_NAME_SELECTED, selected);
+				item.setAttribute("aria-selected", String(selected));
+			} else {
+				for (const previous of this._getSelectedItems()) {
+					previous.classList.remove(CLASS_NAME_SELECTED);
+					previous.setAttribute("aria-selected", "false");
+				}
+				item.classList.add(CLASS_NAME_SELECTED);
+				item.setAttribute("aria-selected", "true");
+			}
+			this._commit(item);
+			if (!multiple) {
+				this.hide();
+				this._toggle.focus();
+			}
+		}
+		_removeValue(value) {
+			const item = SelectorEngine.find(SELECTOR_ITEM$1, this._menu).find((element) => getItemValue(element) === value);
+			if (item?.classList.contains(CLASS_NAME_SELECTED)) {
+				item.classList.remove(CLASS_NAME_SELECTED);
+				item.setAttribute("aria-selected", "false");
+				this._commit(item);
+			}
+		}
+		_removeLastValue() {
+			const selected = this._getSelectedItems();
+			const last = selected[selected.length - 1];
+			if (last) this._removeValue(getItemValue(last));
+		}
+		_commit(item) {
+			this._updateToggleText();
+			this._updateHiddenInput();
+			if (this._select) for (const [element, option] of this._optionByItem) option.selected = element.classList.contains(CLASS_NAME_SELECTED);
+			const selectedValues = this._getSelectedItems().map((element) => getItemValue(element));
+			this._isSyncing = true;
+			EventHandler.trigger(this._element, EVENT_CHANGE$5, {
+				value: this._config.multiple ? selectedValues : getItemValue(item),
+				item
+			});
+			if (this._select) this._select.dispatchEvent(new Event("change", { bubbles: true }));
+			this._isSyncing = false;
+			this._popper?.update();
+		}
+		_getItemLabel(item) {
+			return (SelectorEngine.findOne(SELECTOR_ITEM_LABEL, item) ?? item).textContent.trim();
+		}
+		_labelNodes(item) {
+			const nodes = [];
+			const indicator = SelectorEngine.findOne(SELECTOR_ITEM_INDICATOR, item);
+			if (indicator) nodes.push(indicator.cloneNode(true));
+			nodes.push(Object.assign(document.createElement("span"), {
+				className: "text-truncate",
+				textContent: getItemAttribute(item, "display") ?? this._getItemLabel(item)
+			}));
+			for (const addon of SelectorEngine.children(item, "kbd, .badge")) nodes.push(addon.cloneNode(true));
+			return nodes;
+		}
+		_updateToggleText() {
+			const selectedItems = this._getSelectedItems();
+			if (selectedItems.length === 0) {
+				this._showPlaceholder();
+				return;
+			}
+			this._valueDisplay.classList.remove(CLASS_NAME_PLACEHOLDER);
+			this._valueDisplay.classList.toggle(CLASS_NAME_TAGS, this._isMultipleTags());
+			this._valueDisplay.classList.toggle(CLASS_NAME_TAGS_WRAP, this._isMultipleTags() && this._config.tagsOverflow === "wrap");
+			this._toggle.classList.toggle(CLASS_NAME_HAS_TAGS, this._isMultipleTags());
+			this._toggle.classList.remove(CLASS_NAME_HAS_INDICATOR);
+			if (this._isMultipleTags()) {
+				this._valueDisplay.replaceChildren(...selectedItems.map((item) => this._createTag(item)));
+				this._layoutTags();
+			} else if (this._config.multiple) {
+				this._valueDisplay.replaceChildren(Object.assign(document.createElement("span"), { className: "text-truncate" }));
+				this._layoutList(selectedItems.map((item) => this._getItemLabel(item)));
+			} else {
+				this._valueDisplay.replaceChildren(...this._labelNodes(selectedItems[0]));
+				this._toggle.classList.toggle(CLASS_NAME_HAS_INDICATOR, this._valueDisplay.querySelector(SELECTOR_ITEM_INDICATOR) !== null);
+			}
+		}
+		_layoutValue() {
+			if (this._isMultipleTags()) this._layoutTags();
+			else if (this._config.multiple) this._layoutList(this._getSelectedItems().map((item) => this._getItemLabel(item)));
+		}
+		_layoutList(labels) {
+			const text = SelectorEngine.findOne(".text-truncate", this._valueDisplay);
+			if (!text || labels.length === 0) return;
+			text.textContent = labels.join(", ");
+			if (labels.length < 2 || text.clientWidth === 0 || text.scrollWidth <= text.clientWidth) return;
+			for (let shown = labels.length - 1; shown >= 1; shown--) {
+				text.textContent = `${labels.slice(0, shown).join(", ")} and ${labels.length - shown} more`;
+				if (text.scrollWidth <= text.clientWidth) return;
+			}
+		}
+		_layoutTags() {
+			if (!this._isMultipleTags() || this._config.tagsOverflow !== "count") return;
+			const container = this._valueDisplay;
+			const tags = SelectorEngine.find(".combobox-tag", container);
+			SelectorEngine.findOne(`.${CLASS_NAME_TAG_MORE}`, container)?.remove();
+			for (const tag of tags) tag.classList.remove(CLASS_NAME_HIDDEN$1);
+			if (tags.length < 2 || container.clientWidth === 0 || container.scrollWidth <= container.clientWidth) return;
+			const more = Object.assign(document.createElement("span"), { className: `tag ${CLASS_NAME_TAG_MORE}` });
+			container.append(more);
+			let hidden = 0;
+			while (hidden < tags.length - 1 && container.scrollWidth > container.clientWidth) {
+				tags[tags.length - 1 - hidden].classList.add(CLASS_NAME_HIDDEN$1);
+				hidden++;
+				more.textContent = `+${hidden}`;
+				more.title = `${hidden} more selected`;
+			}
+		}
+		_createTag(item) {
+			const tag = Object.assign(document.createElement("span"), { className: "tag combobox-tag" });
+			tag.append(...this._labelNodes(item));
+			return tag;
+		}
+		_showPlaceholder() {
+			this._valueDisplay.classList.remove(CLASS_NAME_TAGS);
+			this._toggle.classList.remove(CLASS_NAME_HAS_TAGS, CLASS_NAME_HAS_INDICATOR);
+			this._valueDisplay.classList.add(CLASS_NAME_PLACEHOLDER);
+			this._valueDisplay.replaceChildren(this._config.placeholder);
+		}
+		_updateHiddenInput() {
+			if (!this._hiddenInput) return;
+			const values = this._getSelectedItems().map((element) => getItemValue(element));
+			this._hiddenInput.value = this._config.multiple ? values.join(",") : values[0] ?? "";
+		}
+		_getSelectedItems() {
+			return SelectorEngine.find(`${SELECTOR_ITEM$1}.${CLASS_NAME_SELECTED}`, this._menu);
+		}
+		_getVisibleItems() {
+			return SelectorEngine.find(SELECTOR_VISIBLE_ITEMS$1, this._menu).filter((item) => isVisible(item));
+		}
+		_filterItems(query) {
+			const normalizedQuery = this._normalizeText(query.toLowerCase().trim());
+			let visibleCount = 0;
+			let header = null;
+			let headerHasMatch = false;
+			for (const element of Array.from(this._list.children)) if (element.matches(".dropdown-header")) {
+				header?.style.setProperty("display", headerHasMatch ? "" : "none");
+				header = element;
+				headerHasMatch = false;
+			} else if (element.matches(SELECTOR_ITEM$1)) {
+				const matches = !normalizedQuery || this._normalizeText(element.textContent.toLowerCase().trim()).includes(normalizedQuery);
+				element.style.display = matches ? "" : "none";
+				if (matches) {
+					visibleCount++;
+					headerHasMatch = true;
+				}
+			}
+			header?.style.setProperty("display", headerHasMatch ? "" : "none");
+			this._noResults?.classList.toggle(CLASS_NAME_HIDDEN$1, visibleCount > 0);
+			this._highlight(normalizedQuery ? this._getVisibleItems()[0] ?? null : null);
+			this._popper?.update();
+		}
+		_highlight(item) {
+			this._highlighted?.classList.remove(CLASS_NAME_FOCUS);
+			this._highlighted = item;
+			item?.classList.add(CLASS_NAME_FOCUS);
+			if (item) this._searchInput?.setAttribute("aria-activedescendant", item.id);
+			else this._searchInput?.removeAttribute("aria-activedescendant");
+		}
+		_normalizeText(text) {
+			return this._config.searchNormalize ? text.normalize("NFD").replace(/[̀-ͯ]/g, "") : text;
+		}
+		_focusItem(items, index) {
+			if (items.length > 0) items[index === "first" ? 0 : items.length - 1].focus();
+		}
+		_handleToggleKeydown(event) {
+			const { key } = event;
+			if (key === ESCAPE_KEY$4 && this._isShown()) {
+				event.preventDefault();
+				event.stopPropagation();
+				this.hide();
+				return;
+			}
+			if (key === ARROW_DOWN_KEY$2 || key === ARROW_UP_KEY$2) {
+				event.preventDefault();
+				this.show();
+				this._focusItem(this._getVisibleItems(), key === ARROW_DOWN_KEY$2 ? "first" : "last");
+				return;
+			}
+			if ((key === ENTER_KEY || key === SPACE_KEY) && !this._isShown()) {
+				event.preventDefault();
+				this.show();
+				return;
+			}
+			if (key === BACKSPACE_KEY && this._isMultipleTags()) {
+				event.preventDefault();
+				this._removeLastValue();
+				return;
+			}
+			if (this._searchInput && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && !this._isShown()) {
+				event.preventDefault();
+				this.show();
+				this._searchInput.value = key;
+				this._filterItems(key);
+			}
+		}
+		_handleMenuKeydown(event) {
+			const { key } = event;
+			const target = event.target;
+			if (key === ESCAPE_KEY$4) {
+				event.preventDefault();
+				event.stopPropagation();
+				this.hide();
+				this._toggle.focus();
+				return;
+			}
+			if (key === TAB_KEY$2) {
+				this.hide();
+				if (!this._isShown()) this._toggle.focus();
+				return;
+			}
+			if (key === BACKSPACE_KEY && target === this._searchInput && this._searchInput.value === "" && this._isMultipleTags()) {
+				this._removeLastValue();
+				return;
+			}
+			const items = this._getVisibleItems();
+			const inSearch = target === this._searchInput;
+			if (key === ENTER_KEY && inSearch) {
+				event.preventDefault();
+				if (this._highlighted) this._selectItem(this._highlighted);
+				return;
+			}
+			if (key === ARROW_DOWN_KEY$2 || key === ARROW_UP_KEY$2) {
+				event.preventDefault();
+				event.stopPropagation();
+				if (key === ARROW_UP_KEY$2 && this._searchInput && target === items[0]) this._searchInput.focus();
+				else if (key === ARROW_DOWN_KEY$2 && inSearch && this._highlighted) getNextActiveElement(items, this._highlighted, true, false).focus();
+				else if (items.length > 0) getNextActiveElement(items, target, key === ARROW_DOWN_KEY$2, !items.includes(target)).focus();
+				return;
+			}
+			if (this._searchInput && !inSearch && (key === BACKSPACE_KEY || key.length === 1 && key !== SPACE_KEY) && !event.ctrlKey && !event.metaKey && !event.altKey) {
+				this._searchInput.focus();
+				return;
+			}
+			if (key === HOME_KEY$1 || key === END_KEY$1) {
+				if (target.matches("input")) return;
+				event.preventDefault();
+				this._focusItem(items, key === HOME_KEY$1 ? "first" : "last");
+				return;
+			}
+			if ((key === ENTER_KEY || key === SPACE_KEY) && !target.matches("input")) {
+				const item = target.closest(SELECTOR_ITEM$1);
+				if (item && !isDisabled(item)) {
+					event.preventDefault();
+					this._selectItem(item);
+				}
+			}
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	eventActionOnPlugin(Combobox, EVENT_CLICK_DATA_API$9, `${SELECTOR_DATA_TOGGLE$18}:not(select)`, "toggle");
+	registerPlugin(Combobox, { selector: SELECTOR_DATA_TOGGLE$18 });
+	// js/src/util/prefers-reduced-motion.ts
+	var prefersReducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+	// js/src/confetti.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Tabler confetti.ts
+	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$30 = "confetti";
+	var EVENT_KEY$21 = `.${`bs.${NAME$30}`}`;
+	var EVENT_START$1 = `start${EVENT_KEY$21}`;
+	var EVENT_END = `end${EVENT_KEY$21}`;
+	var EVENT_CLICK_DATA_API$8 = `click${EVENT_KEY$21}.data-api`;
+	var CLASS_NAME_CANVAS = `${NAME$30}-canvas`;
+	var SELECTOR_DATA_TOGGLE$17 = `[data-bs-toggle="${NAME$30}"], [data-tblr-toggle="${NAME$30}"]`;
+	var PALETTE = [
+		["blue", "#066fd1"],
+		["azure", "#1877bd"],
+		["indigo", "#4263eb"],
+		["purple", "#ae3ec9"],
+		["pink", "#d3306a"],
+		["red", "#d33637"],
+		["orange", "#c14e00"],
+		["yellow", "#f59f00"],
+		["lime", "#4d7f00"],
+		["green", "#008424"],
+		["teal", "#00825d"],
+		["cyan", "#017d90"]
+	];
+	var REFERENCE_HEIGHT = 800;
+	var FRAME_MS = 1e3 / 60;
+	var MAX_DPR = 2;
+	var Default$27 = {
+		count: 220,
+		duration: 3500,
+		decay: 3.5,
+		fade: .15,
+		speed: 1,
+		colors: null
+	};
+	var DefaultType$27 = {
+		count: "number",
+		duration: "number",
+		decay: "number",
+		fade: "number",
+		speed: "number",
+		colors: "(array|string|null)"
+	};
+	/**
+	* Stage
+	*
+	* One fixed canvas shared by every burst on the page. It is created on the
+	* first burst and removed once the last piece has landed, so an idle page
+	* carries no extra element and no running animation frame.
+	*/
+	var stage = {
+		canvas: null,
+		context: null,
+		particles: [],
+		emitters: [],
+		frame: 0,
+		lastTick: 0,
+		add(emitter) {
+			this._mount();
+			if (!this.context) return false;
+			this.emitters.push(emitter);
+			if (!this.frame) {
+				this.lastTick = performance.now();
+				this.frame = requestAnimationFrame((now) => this._tick(now));
+			}
+			return true;
+		},
+		_mount() {
+			if (this.canvas) return;
+			const canvas = document.createElement("canvas");
+			canvas.className = CLASS_NAME_CANVAS;
+			canvas.setAttribute("aria-hidden", "true");
+			Object.assign(canvas.style, {
+				position: "fixed",
+				inset: "0",
+				width: "100%",
+				height: "100%",
+				zIndex: "9999",
+				pointerEvents: "none",
+				display: "block"
+			});
+			const context = canvas.getContext("2d");
+			if (!context) return;
+			document.body.append(canvas);
+			this.canvas = canvas;
+			this.context = context;
+			this._resize();
+			window.addEventListener("resize", this._onResize);
+		},
+		_unmount() {
+			cancelAnimationFrame(this.frame);
+			this.frame = 0;
+			window.removeEventListener("resize", this._onResize);
+			this.canvas?.remove();
+			this.canvas = null;
+			this.context = null;
+			this.particles = [];
+			this.emitters = [];
+		},
+		_onResize: () => {
+			stage._resize();
+		},
+		_resize() {
+			if (!this.canvas || !this.context) return;
+			const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+			this.canvas.width = document.documentElement.clientWidth * dpr;
+			this.canvas.height = window.innerHeight * dpr;
+			this.context.setTransform(dpr, 0, 0, dpr, 0, 0);
+		},
+		_spawn(emitter) {
+			const { colors, config } = emitter;
+			const speed = window.innerHeight / REFERENCE_HEIGHT * config.speed;
+			return {
+				emitter,
+				x: Math.random() * window.innerWidth,
+				y: -20 - Math.random() * 30,
+				w: 6 + Math.random() * 3.6,
+				h: 10 + Math.random() * 4.4,
+				color: colors[Math.floor(Math.random() * colors.length)] ?? "#000",
+				vx: (Math.random() - .5) * 1.2,
+				vy: (1.5 + Math.random() * 2.1) * speed,
+				speed,
+				angle: Math.random() * Math.PI * 2,
+				spin: (Math.random() - .5) * .25,
+				flip: Math.random() * Math.PI * 2,
+				flipSpeed: .12 + Math.random() * .15,
+				sway: Math.random() * Math.PI * 2,
+				alpha: 1
+			};
+		},
+		_pour(emitter, now) {
+			const { count, duration, decay } = emitter.config;
+			const elapsed = now - emitter.startedAt;
+			if (emitter.stopped || elapsed >= duration) return;
+			const t = elapsed / duration;
+			const target = Math.round(count * (1 - Math.exp(-decay * t)) / (1 - Math.exp(-decay)));
+			while (emitter.emitted < target) {
+				this.particles.push(this._spawn(emitter));
+				emitter.emitted++;
+			}
+		},
+		_tick(now) {
+			const context = this.context;
+			if (!context) return;
+			const step = Math.min((now - this.lastTick) / FRAME_MS, 3);
+			this.lastTick = now;
+			const width = window.innerWidth;
+			const height = window.innerHeight;
+			context.clearRect(0, 0, width, height);
+			for (const emitter of this.emitters) this._pour(emitter, now);
+			for (let i = this.particles.length - 1; i >= 0; i--) {
+				const p = this.particles[i];
+				const fadeFrom = height * (1 - p.emitter.config.fade);
+				p.sway += .05 * step;
+				p.vy = Math.min(p.vy + .025 * p.speed * step, 4.2 * p.speed);
+				p.x += (p.vx + Math.sin(p.sway) * .7) * step;
+				p.y += p.vy * step;
+				p.angle += p.spin * step;
+				p.flip += p.flipSpeed * step;
+				if (p.y > fadeFrom) p.alpha = Math.max(0, 1 - (p.y - fadeFrom) / (height - fadeFrom));
+				if (p.alpha === 0) {
+					this.particles.splice(i, 1);
+					continue;
+				}
+				context.save();
+				context.globalAlpha = p.alpha;
+				context.translate(p.x, p.y);
+				context.rotate(p.angle);
+				context.scale(1, Math.cos(p.flip));
+				context.fillStyle = p.color;
+				context.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+				context.restore();
+			}
+			this._settle(now);
+			if (this.emitters.length === 0) {
+				this._unmount();
+				return;
+			}
+			this.frame = requestAnimationFrame((next) => this._tick(next));
+		},
+		_settle(now) {
+			for (let i = this.emitters.length - 1; i >= 0; i--) {
+				const emitter = this.emitters[i];
+				const pouring = !emitter.stopped && now - emitter.startedAt < emitter.config.duration;
+				const airborne = this.particles.some((p) => p.emitter === emitter);
+				if (pouring || airborne) continue;
+				this.emitters.splice(i, 1);
+				emitter.done = true;
+				if (!emitter.detached) EventHandler.trigger(emitter.element, EVENT_END);
+			}
+		}
+	};
+	/**
+	* Class definition
+	*
+	* Pours a short shower of confetti over the page, like a bucket emptied from
+	* the top edge: dense at first, then thinning out. Nothing is drawn when the
+	* user prefers reduced motion, but the events still fire.
+	*/
+	var Confetti = class extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._emitter = null;
+		}
+		static get Default() {
+			return Default$27;
+		}
+		static get DefaultType() {
+			return DefaultType$27;
+		}
+		static get NAME() {
+			return NAME$30;
+		}
+		burst() {
+			if (EventHandler.trigger(this._element, EVENT_START$1)?.defaultPrevented) return;
+			this.stop();
+			if (prefersReducedMotion()) {
+				EventHandler.trigger(this._element, EVENT_END);
+				return;
+			}
+			this._emitter = {
+				element: this._element,
+				config: this._config,
+				colors: this._colors(),
+				startedAt: performance.now(),
+				emitted: 0,
+				stopped: false,
+				done: false,
+				detached: false
+			};
+			if (!stage.add(this._emitter)) {
+				this._emitter = null;
+				EventHandler.trigger(this._element, EVENT_END);
+			}
+		}
+		stop() {
+			if (this._emitter && !this._emitter.done) this._emitter.stopped = true;
+			this._emitter = null;
+		}
+		dispose() {
+			if (this._emitter) this._emitter.detached = true;
+			this.stop();
+			super.dispose();
+		}
+		_configAfterMerge(config) {
+			if (typeof config.colors === "string") config.colors = config.colors.split(",").map((color) => color.trim()).filter(Boolean);
+			return config;
+		}
+		_colors() {
+			const { colors } = this._config;
+			if (colors && colors.length > 0) return colors;
+			const probe = document.createElement("span");
+			probe.style.display = "none";
+			document.body.append(probe);
+			const style = getComputedStyle(probe);
+			const palette = PALETTE.map(([name, fallback]) => {
+				if (!style.getPropertyValue(`--tblr-${name}`).trim()) return fallback;
+				probe.style.color = `var(--tblr-${name})`;
+				return style.color || fallback;
+			});
+			probe.remove();
+			return palette;
+		}
+	};
+	/**
+	* Data API implementation
+	*
+	* A trigger bursts on its `data-bs-target` when it has one, otherwise on
+	* itself, so the events fire where the page can listen for them.
+	*/
+	EventHandler.on(document, EVENT_CLICK_DATA_API$8, SELECTOR_DATA_TOGGLE$17, function(event) {
+		if (["A", "AREA"].includes(this.tagName)) event.preventDefault();
+		if (isDisabled(this)) return;
+		const target = SelectorEngine.getElementFromSelector(this) || this;
+		const config = Manipulator.getDataAttributes(this);
+		const instance = Confetti.getOrCreateInstance(target, config);
+		if (target !== this) instance._config = instance._getConfig(config);
+		instance.burst();
+	});
+	registerPlugin(Confetti);
+	// js/src/countup.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Tabler countup.ts
+	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$29 = "countup";
+	var EVENT_KEY$20 = `.${`bs.${NAME$29}`}`;
+	var DATA_ATTRIBUTE$1 = `data-${NAME$29}`;
+	var EVENT_START = `start${EVENT_KEY$20}`;
+	var EVENT_COMPLETE$2 = `complete${EVENT_KEY$20}`;
+	var DATA_ATTRIBUTE_ALIAS = `data-tblr-${NAME$29}`;
+	var SELECTOR_DATA_COUNTUP = `[${DATA_ATTRIBUTE$1}], [${DATA_ATTRIBUTE_ALIAS}]`;
+	var Default$26 = {
+		autoAnimate: true,
+		startVal: 0,
+		duration: 2,
+		decimalPlaces: 0,
+		useEasing: true,
+		useGrouping: true,
+		separator: ",",
+		decimal: ".",
+		prefix: "",
+		suffix: "",
+		format: "number",
+		formatter: null
+	};
+	var DefaultType$26 = {
+		autoAnimate: "boolean",
+		startVal: "number",
+		duration: "number",
+		decimalPlaces: "number",
+		useEasing: "boolean",
+		useGrouping: "boolean",
+		separator: "string",
+		decimal: "string",
+		prefix: "string",
+		suffix: "string",
+		format: "string",
+		formatter: "(function|null)"
+	};
+	/**
+	* Helpers
+	*/
+	var coerceOptions = (options) => {
+		const result = { ...options };
+		for (const [key, value] of Object.entries(options)) {
+			const expected = DefaultType$26[key];
+			if (typeof value === "string" && expected === "number" && value.trim() !== "" && !Number.isNaN(Number(value))) result[key] = Number(value);
+			else if (typeof value === "string" && expected === "boolean" && (value === "true" || value === "false")) result[key] = value === "true";
+			else if (typeof value === "number" && expected === "string") result[key] = String(value);
+		}
+		return result;
+	};
+	var parseValue = (input, { format, separator, decimal }) => {
+		if (typeof input === "number") return input;
+		if (format === "time") {
+			const match = /^(\D{0,32})(\d{1,4}):(\d{1,2})/.exec(input);
+			if (!match) return NaN;
+			const minutes = Number(match[2]) * 60 + Number(match[3]);
+			return match[1].trimEnd().endsWith("-") ? -minutes : minutes;
+		}
+		let text = separator ? input.split(separator).join("") : input;
+		if (decimal && decimal !== ".") text = text.split(decimal).join(".");
+		const digit = text.search(/\d/);
+		if (digit === -1) return NaN;
+		const start = text[digit - 1] === "." ? digit - 1 : digit;
+		const run = /[\d\s.]*/y;
+		run.lastIndex = start;
+		const number = run.exec(text)[0].replace(/\s/g, "");
+		return Number.parseFloat((text.slice(0, start).includes("-") ? "-" : "") + number);
+	};
+	var easeOut$1 = (t) => t >= 1 ? 1 : (1 - 2 ** (-10 * t)) * 1024 / 1023;
+	/**
+	* Class definition
+	*
+	* Animates the number written inside the element from `startVal` to it,
+	* formatted with grouping, decimals, a prefix and a suffix. Options come from
+	* the `data-countup` attribute as JSON, or from the config object.
+	*/
+	var CountUp = class extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._endVal = 0;
+			this._value = 0;
+			this._frame = 0;
+			this._observer = null;
+			this._from = 0;
+			this._elapsed = 0;
+			this._running = false;
+			this._paused = false;
+			this._started = false;
+			this._parsed = false;
+			if (!this._element) return;
+			const value = parseValue(this._element.textContent ?? "", this._config);
+			if (Number.isNaN(value)) return;
+			this._parsed = true;
+			this._endVal = value;
+			this._value = this._config.startVal;
+			this._print(this._value);
+			if (!this._config.autoAnimate) {
+				this.start();
+				return;
+			}
+			if (typeof IntersectionObserver === "undefined") {
+				this.start();
+				return;
+			}
+			this._observe();
+		}
+		static get Default() {
+			return Default$26;
+		}
+		static get DefaultType() {
+			return DefaultType$26;
+		}
+		static get NAME() {
+			return NAME$29;
+		}
+		start() {
+			if (!this._parsed) return;
+			this._animate(this._value, this._endVal);
+		}
+		reset() {
+			if (!this._parsed) return;
+			this._stop();
+			this._started = false;
+			this._value = this._config.startVal;
+			this._print(this._value);
+			if (this._config.autoAnimate && !this._observer && typeof IntersectionObserver !== "undefined") this._observe();
+		}
+		update(value) {
+			const parsed = parseValue(value, this._config);
+			if (Number.isNaN(parsed)) return;
+			this._parsed = true;
+			this._endVal = parsed;
+			this._animate(this._value, this._endVal);
+		}
+		pauseResume() {
+			if (this._paused) {
+				this._paused = false;
+				this._run();
+			} else if (this._running) {
+				this._paused = true;
+				cancelAnimationFrame(this._frame);
+			}
+		}
+		dispose() {
+			this._stop();
+			this._observer?.disconnect();
+			if (this._parsed) this._print(this._endVal);
+			super.dispose();
+		}
+		_mergeConfigObj(config, element) {
+			let dataOptions = {};
+			const raw = element?.getAttribute(DATA_ATTRIBUTE$1) ?? element?.getAttribute(DATA_ATTRIBUTE_ALIAS);
+			if (raw) try {
+				const parsed = JSON.parse(raw);
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) dataOptions = parsed;
+			} catch {}
+			return super._mergeConfigObj({
+				...coerceOptions(dataOptions),
+				...config
+			}, element);
+		}
+		_observe() {
+			this._observer = new IntersectionObserver((entries) => this._observerCallback(entries));
+			this._observer.observe(this._element);
+		}
+		_observerCallback(entries) {
+			if (entries.some((entry) => entry.isIntersecting)) {
+				this._observer?.disconnect();
+				this._observer = null;
+				if (!this._started) this.start();
+			}
+		}
+		_animate(from, to) {
+			this._stop();
+			this._started = true;
+			if (from === to || this._config.duration <= 0 || prefersReducedMotion()) {
+				this._finish(to);
+				return;
+			}
+			this._from = from;
+			this._elapsed = 0;
+			this._running = true;
+			EventHandler.trigger(this._element, EVENT_START);
+			this._run();
+		}
+		_run() {
+			const duration = this._config.duration * 1e3;
+			let last = performance.now();
+			const step = (now) => {
+				this._elapsed += now - last;
+				last = now;
+				const t = Math.min(1, this._elapsed / duration);
+				const progress = this._config.useEasing ? easeOut$1(t) : t;
+				this._value = this._from + (this._endVal - this._from) * progress;
+				this._print(this._value);
+				if (t < 1) this._frame = requestAnimationFrame(step);
+				else this._finish(this._endVal);
+			};
+			this._frame = requestAnimationFrame(step);
+		}
+		_finish(value) {
+			this._running = false;
+			this._paused = false;
+			this._value = value;
+			this._print(value);
+			EventHandler.trigger(this._element, EVENT_COMPLETE$2);
+		}
+		_stop() {
+			cancelAnimationFrame(this._frame);
+			this._running = false;
+			this._paused = false;
+		}
+		_print(value) {
+			this._element.textContent = this._format(value);
+		}
+		_format(value) {
+			const { decimalPlaces, useGrouping, separator, decimal, prefix, suffix, format, formatter } = this._config;
+			if (formatter) return formatter(value);
+			if (format === "time") {
+				const rounded = Math.sign(value) * Math.round(Math.abs(value));
+				const minutes = Math.abs(rounded);
+				return `${rounded < 0 ? "-" : ""}${prefix}${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}${suffix}`;
+			}
+			const fixed = value.toFixed(decimalPlaces);
+			const [integer, fraction] = fixed.replace("-", "").split(".");
+			const grouped = useGrouping ? integer.replace(/\B(?=(\d{3})+(?!\d))/g, separator) : integer;
+			return `${Number(fixed) < 0 ? "-" : ""}${prefix}${grouped}${fraction ? decimal + fraction : ""}${suffix}`;
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	registerPlugin(CountUp, { selector: SELECTOR_DATA_COUNTUP });
+	// js/src/util/form-reset.ts
+	/**
+	* Runs the callback after a form was reset, when `belongs` accepts that form.
+	* `reset` fires before the browser restores the fields, so the callback waits
+	* a tick, and a reset that was prevented is skipped. The listener sits on the
+	* document, so a field that moves to another form is still covered.
+	* Returns a function that stops the listening.
+	*/
+	var onFormReset = (belongs, callback) => {
+		let active = true;
+		const handler = (event) => {
+			const form = event.target;
+			setTimeout(() => {
+				if (active && !event.defaultPrevented && belongs(form)) callback();
+			});
+		};
+		document.addEventListener("reset", handler, true);
+		return () => {
+			active = false;
+			document.removeEventListener("reset", handler, true);
+		};
+	};
+	// js/src/datepicker.ts
+	/**
+	* Constants
+	*/
+	var NAME$28 = "datepicker";
+	var EVENT_KEY$19 = `.${`bs.${NAME$28}`}`;
+	var DATA_API_KEY$6 = ".data-api";
+	var EVENT_CHANGE$4 = `change${EVENT_KEY$19}`;
+	var EVENT_SHOW$7 = `show${EVENT_KEY$19}`;
+	var EVENT_SHOWN$7 = `shown${EVENT_KEY$19}`;
+	var EVENT_HIDE$7 = `hide${EVENT_KEY$19}`;
+	var EVENT_HIDDEN$7 = `hidden${EVENT_KEY$19}`;
+	var EVENT_FOCUSIN$3 = `focusin${EVENT_KEY$19}`;
+	var EVENT_CLICK_DATA_API$7 = `click${EVENT_KEY$19}${DATA_API_KEY$6}`;
+	var EVENT_FOCUSIN_DATA_API = `focusin${EVENT_KEY$19}${DATA_API_KEY$6}`;
+	var SELECTOR_DATA_TOGGLE$16 = "[data-bs-toggle=\"datepicker\"], [data-tblr-toggle=\"datepicker\"]";
+	var SELECTOR_FOCUS_TRAP = ".modal, .offcanvas";
+	var SELECTOR_DISPLAY = "[data-bs-datepicker-display], [data-tblr-datepicker-display]";
+	var SELECTOR_INPUT_WRAPPER = ".input-icon, .input-group";
+	var SELECTOR_BOUND_INPUT = "input[type=\"hidden\"], input[name]";
+	var HIDE_DELAY = 100;
+	var DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+	var FORMAT_TOKENS = /YYYY|MM|M|DD|D/g;
+	var ISO_FORMAT = "YYYY-MM-DD";
+	var EXTENSION_NAMES = [
+		"annotations",
+		"months",
+		"motion",
+		"time",
+		"weeks"
+	];
+	var writtenSelections = /* @__PURE__ */ new WeakMap();
+	var Default$25 = {
+		boundInput: null,
+		datepickerTheme: null,
+		dateMin: null,
+		dateMax: null,
+		dateFormat: null,
+		displayElement: null,
+		displayMonthsCount: 1,
+		firstWeekday: 1,
+		inline: false,
+		locale: "default",
+		positionElement: null,
+		selectedDates: [],
+		selectionMode: "single",
+		placement: "left",
+		weekNumbers: false,
+		vcpOptions: {}
+	};
+	var DefaultType$25 = {
+		boundInput: "(null|string|element)",
+		datepickerTheme: "(null|string)",
+		dateMin: "(null|string|number|object|date)",
+		dateMax: "(null|string|number|object|date)",
+		dateFormat: "(null|string|object|function)",
+		displayElement: "(null|string|element|boolean)",
+		displayMonthsCount: "number",
+		firstWeekday: "number",
+		inline: "boolean",
+		locale: "string",
+		positionElement: "(null|string|element)",
+		selectedDates: "array",
+		selectionMode: "string",
+		placement: "(string|array)",
+		weekNumbers: "boolean",
+		vcpOptions: "object"
+	};
+	var validDates = (dates) => dates.filter((date) => typeof date === "string" && DATE_PATTERN.test(date));
+	var pad = (value, length = 2) => String(value).padStart(length, "0");
+	var formatPattern = (date, pattern) => {
+		const parts = {
+			YYYY: pad(date.getFullYear(), 4),
+			MM: pad(date.getMonth() + 1),
+			M: String(date.getMonth() + 1),
+			DD: pad(date.getDate()),
+			D: String(date.getDate())
+		};
+		return pattern.replace(FORMAT_TOKENS, (token) => parts[token]);
+	};
+	var parsePattern = (value, pattern) => {
+		const order = [];
+		const source = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(FORMAT_TOKENS, (token) => {
+			order.push(token[0]);
+			return token === "YYYY" ? "(\\d{4})" : token.length === 2 ? "(\\d{2})" : "(\\d{1,2})";
+		});
+		const match = new RegExp(`^${source}$`).exec(value);
+		if (!match) return null;
+		const parts = {
+			Y: 0,
+			M: 1,
+			D: 1
+		};
+		order.forEach((key, index) => {
+			parts[key] = Number(match[index + 1]);
+		});
+		const { Y: year = 0, M: month = 1, D: day = 1 } = parts;
+		const date = new Date(year, month - 1, day);
+		return date.getMonth() === month - 1 && date.getDate() === day ? `${pad(year, 4)}-${pad(month)}-${pad(day)}` : null;
+	};
+	var afterPluginTimers = (callback) => {
+		setTimeout(() => setTimeout(callback));
+	};
+	/**
+	* Class definition
+	*
+	* Wraps Vanilla Calendar Pro (https://vanilla-calendar.pro), loaded separately
+	* as `window.VanillaCalendarPro`. Without the plugin the component is inert.
+	* Same options, methods and events as Bootstrap 6's Datepicker, so markup
+	* written for one works with the other.
+	*/
+	var Datepicker = class extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._calendar = null;
+			this._isShown = false;
+			this._isShowing = false;
+			this._isHiding = false;
+			this._isSilent = false;
+			this._skipPluginShow = false;
+			this._resolveShown = null;
+			this._hideTimeout = 0;
+			this._isInput = false;
+			this._isInline = false;
+			this._boundInput = null;
+			this._boundInputInside = false;
+			this._positionElement = null;
+			this._displayElement = null;
+			this._themeObserver = null;
+			this._onFocusIn = null;
+			this._onResize = () => this._alignToPositionElement();
+			this._onPopupFocusIn = (event) => event.stopPropagation();
+			this._onInputChange = (event) => this._handleInputChange(event);
+			this._selectedDates = [];
+			this._initialBoundValue = "";
+			this._initialText = "";
+			this._offFormReset = null;
+			if (!this._element || !window.VanillaCalendarPro) return;
+			this._initCalendar();
+		}
+		static get Default() {
+			return Default$25;
+		}
+		static get DefaultType() {
+			return DefaultType$25;
+		}
+		static get NAME() {
+			return NAME$28;
+		}
+		/** The Vanilla Calendar Pro instance, for options the component does not expose. */
+		get calendar() {
+			return this._calendar;
+		}
+		toggle() {
+			if (this._config.inline) return Promise.resolve();
+			return this._isShown ? this.hide() : this.show();
+		}
+		async show() {
+			if (this._config.inline) return;
+			if (!this._calendar || isDisabled(this._element) || this._isShown || this._isShowing) return;
+			if (EventHandler.trigger(this._element, EVENT_SHOW$7)?.defaultPrevented) return;
+			this._isShowing = true;
+			this._skipPluginShow = false;
+			try {
+				this._calendar.show();
+				if (!this._isShown) await new Promise((resolve) => {
+					this._resolveShown = resolve;
+					afterPluginTimers(resolve);
+				});
+			} finally {
+				this._resolveShown = null;
+				this._isShowing = false;
+			}
+		}
+		async hide() {
+			if (this._config.inline) return;
+			if (!this._calendar || !this._isShown) return;
+			if (EventHandler.trigger(this._element, EVENT_HIDE$7)?.defaultPrevented) return;
+			this._skipPluginShow = true;
+			afterPluginTimers(() => {
+				this._skipPluginShow = false;
+			});
+			this._isHiding = true;
+			try {
+				this._calendar.hide();
+			} finally {
+				this._isHiding = false;
+			}
+		}
+		dispose() {
+			window.clearTimeout(this._hideTimeout);
+			this._themeObserver?.disconnect();
+			window.removeEventListener("resize", this._onResize);
+			this._element.removeEventListener("change", this._onInputChange);
+			this._offFormReset?.();
+			if (this._onFocusIn) EventHandler.off(document, EVENT_FOCUSIN$3, this._onFocusIn);
+			if (this._calendar) {
+				this._calendar.destroy();
+				const clone = this._calendar.context.mainElement;
+				if (clone && clone !== this._element && clone.isConnected) {
+					if (this._isInput) clone.replaceWith(this._element);
+					else if (this._boundInput && this._boundInputInside) {
+						const copy = SelectorEngine.findOne(SELECTOR_BOUND_INPUT, clone);
+						if (copy) copy.replaceWith(this._boundInput);
+						else clone.append(this._boundInput);
+					}
+				}
+			}
+			super.dispose();
+		}
+		getSelectedDates() {
+			const dates = this._calendar?.context?.selectedDates;
+			return dates && dates.length > 0 ? validDates(dates) : [...this._selectedDates];
+		}
+		setSelectedDates(dates) {
+			this._select(dates.map((date) => this._toIsoDate(date)));
+			this._writeSelection(this._selectedDates);
+		}
+		_initCalendar() {
+			this._isInput = this._element.tagName === "INPUT";
+			this._isInline = this._config.inline;
+			this._boundInput = this._resolveBoundInput();
+			this._boundInputInside = Boolean(this._boundInput && this._element.contains(this._boundInput));
+			this._positionElement = this._resolvePositionElement();
+			this._displayElement = this._resolveDisplayElement();
+			this._selectedDates = [...this._config.selectedDates];
+			this._initialBoundValue = this._boundInput?.value ?? "";
+			this._initialText = this._displayElement ? this._displayElement.textContent ?? "" : "";
+			this._calendar = new window.VanillaCalendarPro.Calendar(this._element, this._buildCalendarOptions());
+			this._calendar.init();
+			if (this._boundInput && !this._boundInput.isConnected) this._element.after(this._boundInput);
+			this._setupThemeObserver();
+			this._setupDismissOnFocus();
+			if (this._isInput) this._element.addEventListener("change", this._onInputChange);
+			this._offFormReset = onFormReset((form) => form === this._form(), () => this._handleFormReset());
+			this._readInitialSelection();
+		}
+		_form() {
+			return this._boundInput?.form ?? (this._isInput ? this._element.form : this._element.closest("form"));
+		}
+		_handleFormReset() {
+			if (this._boundInput) this._boundInput.value = this._initialBoundValue;
+			if (this._displayElement) this._displayElement.textContent = this._initialText;
+			this._select(this._config.selectedDates);
+			this._readInitialSelection();
+		}
+		_readInitialSelection() {
+			if (this._isInput && this._element.value) this._parseInputValue();
+			const boundDates = this._boundInput?.value.split(",").filter((date) => DATE_PATTERN.test(date));
+			if (this._selectedDates.length === 0 && boundDates?.length) this._select(boundDates);
+			this._updateDisplayWithSelectedDates();
+		}
+		_updateDisplayWithSelectedDates() {
+			if (this._selectedDates.length === 0) return;
+			this._writeSelection(this._selectedDates);
+		}
+		_writeSelection(selectedDates) {
+			const formattedDate = this._formatDateForInput(selectedDates);
+			if (this._isInput) {
+				this._element.value = formattedDate;
+				writtenSelections.set(this._element, {
+					text: formattedDate,
+					dates: [...selectedDates]
+				});
+			}
+			if (this._boundInput) this._boundInput.value = selectedDates.join(",");
+			if (this._displayElement) this._displayElement.textContent = formattedDate;
+		}
+		_resolveBoundInput() {
+			const { boundInput } = this._config;
+			if (boundInput) return getElement(boundInput);
+			return this._isInline && !this._isInput ? SelectorEngine.findOne(SELECTOR_BOUND_INPUT, this._element) : null;
+		}
+		_resolvePositionElement() {
+			let { positionElement } = this._config;
+			if (typeof positionElement === "string") positionElement = getElement(positionElement);
+			if (!positionElement && this._isInput && !this._isInline) positionElement = this._element.closest(SELECTOR_INPUT_WRAPPER);
+			return positionElement || this._element;
+		}
+		_resolveDisplayElement() {
+			const { displayElement } = this._config;
+			if (typeof displayElement === "string") return getElement(displayElement);
+			if (displayElement === true || displayElement === null && !this._isInput && !this._isInline) return SelectorEngine.findOne(SELECTOR_DISPLAY, this._element) || this._element;
+			return displayElement;
+		}
+		_alignToPositionElement() {
+			const mainElement = this._calendar?.context?.mainElement;
+			if (!mainElement || this._isInline || !this._positionElement || this._positionElement === this._element) return;
+			const anchor = this._positionElement.getBoundingClientRect();
+			const popup = mainElement.getBoundingClientRect();
+			let placement = Array.isArray(this._config.placement) ? this._config.placement[1] : this._config.placement;
+			if (placement === "auto") placement = anchor.left + popup.width > document.documentElement.clientWidth ? "right" : "left";
+			const left = placement === "right" ? anchor.right - popup.width : placement === "center" ? anchor.left + (anchor.width - popup.width) / 2 : anchor.left;
+			mainElement.style.left = `${left + window.scrollX}px`;
+		}
+		_getThemeAncestor() {
+			return this._element.closest("[data-bs-theme]");
+		}
+		_getEffectiveTheme() {
+			const { datepickerTheme } = this._config;
+			if (datepickerTheme) return datepickerTheme;
+			return this._getThemeAncestor()?.getAttribute("data-bs-theme") || null;
+		}
+		_syncThemeAttribute(element) {
+			if (!element || !this._isInline && element === this._element || this._isInline && !this._config.datepickerTheme) return;
+			const theme = this._getEffectiveTheme();
+			if (theme) element.setAttribute("data-bs-theme", theme);
+			else element.removeAttribute("data-bs-theme");
+		}
+		_setupThemeObserver() {
+			if (this._isInline || this._config.datepickerTheme) return;
+			const ancestor = this._getThemeAncestor() ?? document.documentElement;
+			this._themeObserver = new MutationObserver(() => {
+				this._syncThemeAttribute(this._calendar?.context?.mainElement);
+			});
+			this._themeObserver.observe(ancestor, {
+				attributes: true,
+				attributeFilter: ["data-bs-theme"]
+			});
+		}
+		_setupDismissOnFocus() {
+			if (this._isInline) return;
+			this._onFocusIn = (event) => {
+				if (!this._isShown) return;
+				const { target } = event;
+				const mainElement = this._calendar?.context?.mainElement;
+				if (target instanceof Node && (this._element.contains(target) || mainElement?.contains(target))) return;
+				this.hide();
+			};
+			EventHandler.on(document, EVENT_FOCUSIN$3, this._onFocusIn);
+		}
+		_silently(callback) {
+			this._isSilent = true;
+			callback();
+			this._isSilent = false;
+		}
+		_handlePluginShow() {
+			const calendar = this._calendar;
+			if (!calendar) return;
+			if (!this._isSilent && !this._isShown) {
+				if (this._skipPluginShow || !this._isShowing && EventHandler.trigger(this._element, EVENT_SHOW$7)?.defaultPrevented) {
+					this._silently(() => calendar.hide());
+					return;
+				}
+			}
+			const wasShown = this._isShown;
+			this._isShown = true;
+			if (this._element.closest(SELECTOR_FOCUS_TRAP)) calendar.context.mainElement.addEventListener("focusin", this._onPopupFocusIn);
+			this._syncThemeAttribute(calendar.context.mainElement);
+			this._alignToPositionElement();
+			window.removeEventListener("resize", this._onResize);
+			window.addEventListener("resize", this._onResize);
+			if (!wasShown) EventHandler.trigger(this._element, EVENT_SHOWN$7);
+			this._resolveShown?.();
+		}
+		_handlePluginHide() {
+			const calendar = this._calendar;
+			if (!calendar || this._isSilent || !this._isShown) return;
+			if (!this._isHiding && EventHandler.trigger(this._element, EVENT_HIDE$7)?.defaultPrevented) {
+				this._silently(() => calendar.show());
+				return;
+			}
+			this._isShown = false;
+			window.removeEventListener("resize", this._onResize);
+			EventHandler.trigger(this._element, EVENT_HIDDEN$7);
+		}
+		/** @internal */
+		_calendarExtensions(own = []) {
+			const library = window.VanillaCalendarPro;
+			const extensions = [...own];
+			for (const name of EXTENSION_NAMES) {
+				const extension = library?.[name];
+				if (extension && typeof extension === "object" && !extensions.includes(extension)) extensions.push(extension);
+			}
+			return extensions;
+		}
+		/** @internal */
+		_buildCalendarOptions() {
+			const theme = this._getEffectiveTheme();
+			const vcpTheme = !theme || theme === "auto" ? "system" : theme;
+			const vcpOptions = this._config.vcpOptions;
+			const extensions = this._calendarExtensions(vcpOptions.extensions);
+			const calendarOptions = {
+				...vcpOptions,
+				...extensions.length > 0 ? { extensions } : {},
+				...this._isInput || vcpOptions.openOnFocus !== void 0 ? {} : { openOnFocus: false },
+				inputMode: !this._isInline,
+				positionToInput: this._config.placement,
+				firstWeekday: this._config.firstWeekday,
+				locale: this._config.locale,
+				selectionDatesMode: this._config.selectionMode,
+				selectedDates: this._config.selectedDates,
+				displayMonthsCount: this._config.displayMonthsCount,
+				enableWeekNumbers: this._config.weekNumbers || Boolean(vcpOptions.enableWeekNumbers),
+				type: this._config.displayMonthsCount > 1 ? "multiple" : "default",
+				selectedTheme: vcpTheme,
+				themeAttrDetect: "[data-bs-theme]",
+				onClickDate: (self, event) => this._handleDateClick(self, event),
+				onInit: (self) => {
+					this._syncThemeAttribute(self.context.mainElement);
+				},
+				onShow: () => this._handlePluginShow(),
+				onHide: () => this._handlePluginHide()
+			};
+			const [firstSelected] = this._config.selectedDates;
+			if (firstSelected) {
+				const firstDate = this._parseDate(firstSelected);
+				calendarOptions.selectedMonth = firstDate.getMonth();
+				calendarOptions.selectedYear = firstDate.getFullYear();
+			}
+			if (this._config.dateMin) calendarOptions.dateMin = this._config.dateMin;
+			if (this._config.dateMax) calendarOptions.dateMax = this._config.dateMax;
+			return calendarOptions;
+		}
+		/** @internal */
+		_handleDateClick(self, event) {
+			const selectedDates = validDates(self.context.selectedDates);
+			this._selectedDates = selectedDates;
+			this._writeSelection(selectedDates);
+			const args = {
+				dates: selectedDates,
+				event
+			};
+			EventHandler.trigger(this._element, EVENT_CHANGE$4, args);
+			this._maybeHideAfterSelection(selectedDates);
+		}
+		_maybeHideAfterSelection(selectedDates) {
+			if (this._isInline) return;
+			if (this._config.selectionMode === "single" && selectedDates.length > 0 || this._config.selectionMode === "multiple-ranged" && selectedDates.length >= 2) {
+				window.clearTimeout(this._hideTimeout);
+				this._hideTimeout = window.setTimeout(() => void this.hide(), HIDE_DELAY);
+			}
+		}
+		_parseDate(dateStr) {
+			const [year = 0, month = 1, day = 1] = dateStr.split("-").map(Number);
+			return new Date(year, month - 1, day);
+		}
+		_formatDate(dateStr) {
+			const date = this._parseDate(dateStr);
+			const locale = this._config.locale === "default" ? void 0 : this._config.locale;
+			const { dateFormat } = this._config;
+			if (typeof dateFormat === "string") return formatPattern(date, this._formatPattern());
+			if (typeof dateFormat === "function") return dateFormat(date, locale);
+			if (dateFormat && typeof dateFormat === "object") return new Intl.DateTimeFormat(locale, dateFormat).format(date);
+			return date.toLocaleDateString(locale);
+		}
+		_formatPattern() {
+			const { dateFormat } = this._config;
+			if (typeof dateFormat !== "string") return null;
+			return dateFormat.toLowerCase() === "iso" ? ISO_FORMAT : dateFormat;
+		}
+		_dateSeparator() {
+			return this._config.selectionMode === "multiple-ranged" ? " – " : ", ";
+		}
+		_formatDateForInput(selectedDates) {
+			const dates = validDates(selectedDates);
+			if (dates.length === 0) return "";
+			if (dates.length === 1) return this._formatDate(dates[0]);
+			return dates.map((date) => this._formatDate(date)).join(this._dateSeparator());
+		}
+		_parseInputValue() {
+			const value = this._element.value.trim();
+			if (!value) return;
+			const written = writtenSelections.get(this._element);
+			if (written && written.text.trim() === value) {
+				this._select(written.dates);
+				return;
+			}
+			const dates = this._readDates(value, this._formatPattern());
+			if (dates) {
+				this._select(dates);
+				return;
+			}
+			if (!DATE_PATTERN.test(value)) return;
+			const date = this._parseDate(value);
+			if (Number.isNaN(date.getTime())) return;
+			this._select([this._toIsoDate(date)]);
+		}
+		_readDates(value, pattern) {
+			if (!pattern) return null;
+			const dates = (this._config.selectionMode === "single" ? [value] : value.split(this._dateSeparator().trim())).map((part) => parsePattern(part.trim(), pattern));
+			return dates.every(Boolean) ? dates : null;
+		}
+		_localePattern() {
+			if (this._config.dateFormat !== null) return null;
+			const locale = this._config.locale === "default" ? void 0 : this._config.locale;
+			const tokens = {
+				day: "D",
+				month: "M",
+				year: "YYYY"
+			};
+			const pattern = new Intl.DateTimeFormat(locale).formatToParts(new Date(2e3, 10, 22)).map(({ type, value }) => tokens[type] ?? value).join("");
+			return parsePattern(this._formatDate("2000-11-22"), pattern) === "2000-11-22" ? pattern : null;
+		}
+		_handleInputChange(event) {
+			const value = this._element.value.trim();
+			const dates = value ? this._readDates(value, this._formatPattern() ?? this._localePattern()) ?? this._readDates(value, ISO_FORMAT) : [];
+			const outOfRange = dates?.some((date) => !this._isInRange(date));
+			if (!dates || outOfRange) {
+				if (this._boundInput || outOfRange) this._writeSelection(this._selectedDates);
+				return;
+			}
+			this._select(dates);
+			this._writeSelection(dates);
+			const args = {
+				dates,
+				event
+			};
+			EventHandler.trigger(this._element, EVENT_CHANGE$4, args);
+		}
+		_isInRange(date) {
+			const { dateMin, dateMax } = this._config;
+			const vcpOptions = this._config.vcpOptions;
+			const min = this._limit(dateMin ?? vcpOptions.dateMin);
+			const max = this._limit(dateMax ?? vcpOptions.dateMax);
+			return (!min || date >= min) && (!max || date <= max);
+		}
+		_limit(value) {
+			if (value === null || value === void 0) return null;
+			const date = this._toIsoDate(value === "today" ? /* @__PURE__ */ new Date() : value);
+			return DATE_PATTERN.test(date) ? date : null;
+		}
+		_select(dates) {
+			this._selectedDates = [...dates];
+			this._calendar?.set({
+				selectedDates: this._selectedDates,
+				...this._monthOf(this._selectedDates[0])
+			});
+		}
+		_toIsoDate(value) {
+			if (typeof value === "string" && DATE_PATTERN.test(value)) return value;
+			const date = value instanceof Date ? value : typeof value === "string" && DATE_PATTERN.test(value) ? this._parseDate(value) : new Date(value);
+			if (Number.isNaN(date.getTime())) return String(value);
+			return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+		}
+		/** @internal */
+		_monthOf(value) {
+			if (!value || !DATE_PATTERN.test(value)) return {};
+			const date = this._parseDate(value);
+			return {
+				selectedMonth: date.getMonth(),
+				selectedYear: date.getFullYear()
+			};
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	EventHandler.on(document, EVENT_CLICK_DATA_API$7, SELECTOR_DATA_TOGGLE$16, function(event) {
+		if (this.tagName === "INPUT" || this.dataset.bsInline === "true" || this.dataset.tblrInline === "true") return;
+		event.preventDefault();
+		Datepicker.getOrCreateInstance(this).toggle();
+	});
+	EventHandler.on(document, EVENT_FOCUSIN_DATA_API, SELECTOR_DATA_TOGGLE$16, function() {
+		if (this.tagName !== "INPUT") return;
+		Datepicker.getOrCreateInstance(this).show();
+	});
+	registerPlugin(Datepicker, {
+		selector: SELECTOR_DATA_TOGGLE$16,
+		filter: (element) => {
+			const { dataset } = element;
+			return dataset.bsInline === "true" || dataset.tblrInline === "true" || "bsSelectedDates" in dataset || "tblrSelectedDates" in dataset || "bsBoundInput" in dataset || "tblrBoundInput" in dataset || Boolean(element.value);
+		}
+	});
+	// js/src/dropzone.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap dropzone.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$27 = "dropzone";
+	var EVENT_KEY$18 = `.${`bs.${NAME$27}`}`;
+	var EVENT_ADD = `add${EVENT_KEY$18}`;
+	var EVENT_ADDED = `added${EVENT_KEY$18}`;
+	var EVENT_REMOVED = `removed${EVENT_KEY$18}`;
+	var EVENT_REJECTED = `rejected${EVENT_KEY$18}`;
+	var EVENT_UPLOAD = `upload${EVENT_KEY$18}`;
+	var EVENT_PROGRESS = `progress${EVENT_KEY$18}`;
+	var EVENT_UPLOADED = `uploaded${EVENT_KEY$18}`;
+	var EVENT_FAILED = `failed${EVENT_KEY$18}`;
+	var CLASS_NAME_DRAGOVER = "dropzone-dragover";
+	var CLASS_NAME_LIST = "dropzone-list";
+	var CLASS_NAME_ITEM = "dropzone-item";
+	var CLASS_NAME_ITEM_ICON = "file-icon file-icon-sm";
+	var CLASS_NAME_ITEM_BODY = "dropzone-item-body";
+	var CLASS_NAME_ITEM_NAME = "dropzone-item-name";
+	var CLASS_NAME_ITEM_META = "dropzone-item-meta";
+	var CLASS_NAME_ITEM_REMOVE = "dropzone-item-remove";
+	var SELECTOR_DATA_TOGGLE$15 = "[data-bs-toggle=\"dropzone\"], [data-tblr-toggle=\"dropzone\"]";
+	var SELECTOR_INPUT$2 = "input[type=\"file\"]";
+	var SELECTOR_LIST = `.${CLASS_NAME_LIST}`;
+	var SELECTOR_ITEM_REMOVE = `.${CLASS_NAME_ITEM_REMOVE}`;
+	var DRAG_OVER_EVENTS = ["dragenter", "dragover"];
+	var SIZE_UNITS = [
+		"B",
+		"kB",
+		"MB",
+		"GB"
+	];
+	var Default$24 = {
+		accept: null,
+		autoUpload: true,
+		headers: null,
+		maxFiles: null,
+		maxSize: null,
+		method: "post",
+		paramName: null,
+		textFailed: "Upload failed",
+		textInvalidType: "This file type is not allowed",
+		textRemove: "Remove file",
+		textTooLarge: "File is too large (max {size})",
+		textTooMany: "Too many files (max {count})",
+		url: null
+	};
+	var DefaultType$24 = {
+		accept: "(string|null)",
+		autoUpload: "boolean",
+		headers: "(object|null)",
+		maxFiles: "(number|null)",
+		maxSize: "(number|null)",
+		method: "string",
+		paramName: "(string|null)",
+		textFailed: "string",
+		textInvalidType: "string",
+		textRemove: "string",
+		textTooLarge: "string",
+		textTooMany: "string",
+		url: "(string|null)"
+	};
+	var formatSize = (bytes) => {
+		let value = bytes;
+		let unit = 0;
+		while (value >= 1024 && unit < SIZE_UNITS.length - 1) {
+			value /= 1024;
+			unit++;
+		}
+		return `${unit ? Number(value.toFixed(1)) : value} ${SIZE_UNITS[unit]}`;
+	};
+	var matchesAccept = (file, accept) => {
+		const name = file.name.toLowerCase();
+		const type = file.type.toLowerCase();
+		const tokens = accept.split(",").map((token) => token.trim().toLowerCase()).filter(Boolean);
+		return tokens.length === 0 || tokens.some((token) => {
+			if (token.startsWith(".")) return name.endsWith(token);
+			return token.endsWith("/*") ? type.startsWith(token.slice(0, -1)) : type === token;
+		});
+	};
+	var fileType = (name) => /\.([a-z0-9]{1,4})$/i.exec(name)?.[1] ?? null;
+	var createElement = (className, tag = "div") => {
+		const element = document.createElement(tag);
+		element.className = className;
+		return element;
+	};
+	/**
+	* Class definition
+	*
+	* The real `<input type="file">` inside `.dropzone` stays the source of truth:
+	* without the `url` option the chosen files are written back to it, so they
+	* are sent with an ordinary form submit. With `url` every file is uploaded on
+	* its own and the input is kept empty.
+	*/
+	var Dropzone = class extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._ownsList = false;
+			this._items = [];
+			this._onChange = () => {
+				this.addFiles(this._input.files ?? []);
+			};
+			this._onDragOver = (event) => {
+				if (this._isFileDrag(event)) {
+					event.preventDefault();
+					this._element.classList.add(CLASS_NAME_DRAGOVER);
+				}
+			};
+			this._onDragLeave = (event) => {
+				if (!this._element.contains(event.relatedTarget)) this._element.classList.remove(CLASS_NAME_DRAGOVER);
+			};
+			this._onDrop = (event) => {
+				const { dataTransfer } = event;
+				if (!dataTransfer || !this._isFileDrag(event)) return;
+				event.preventDefault();
+				this._element.classList.remove(CLASS_NAME_DRAGOVER);
+				this.addFiles(dataTransfer.files);
+			};
+			this._onListClick = (event) => {
+				const button = event.target.closest(SELECTOR_ITEM_REMOVE);
+				const item = button && this._items.find(({ element }) => element.contains(button));
+				if (item) {
+					this._removeItem(item);
+					this._sync();
+				}
+			};
+			this._onReset = () => this.clear();
+			if (!this._element) return;
+			const input = SelectorEngine.findOne(SELECTOR_INPUT$2, this._element);
+			if (!input) return;
+			this._input = input;
+			const list = SelectorEngine.findOne(SELECTOR_LIST, this._element);
+			this._ownsList = !list;
+			this._list = list ?? createElement(CLASS_NAME_LIST);
+			if (!list) {
+				this._list.setAttribute("aria-live", "polite");
+				this._element.append(this._list);
+			}
+			this._addEventListeners();
+		}
+		static get Default() {
+			return Default$24;
+		}
+		static get DefaultType() {
+			return DefaultType$24;
+		}
+		static get NAME() {
+			return NAME$27;
+		}
+		getFiles() {
+			return this._items.filter(({ status }) => status !== "rejected").map(({ file }) => file);
+		}
+		addFiles(files) {
+			let incoming = Array.from(files);
+			if (!this._input.multiple) {
+				incoming = incoming.slice(0, 1);
+				if (incoming.length > 0) this._removeAll();
+			}
+			const added = [];
+			for (const file of incoming) {
+				const reason = this._validate(file);
+				if (!reason && EventHandler.trigger(this._element, EVENT_ADD, { file })?.defaultPrevented) continue;
+				const item = this._createItem(file, reason);
+				this._items.push(item);
+				this._list.append(item.element);
+				if (reason) EventHandler.trigger(this._element, EVENT_REJECTED, {
+					file,
+					reason
+				});
+				else {
+					added.push(item);
+					EventHandler.trigger(this._element, EVENT_ADDED, { file });
+				}
+			}
+			this._sync();
+			if (this._config.url && this._config.autoUpload) for (const item of added) this._upload(item);
+		}
+		removeFile(file) {
+			const item = this._items.find((candidate) => candidate.file === file);
+			if (item) {
+				this._removeItem(item);
+				this._sync();
+			}
+		}
+		clear() {
+			this._removeAll();
+			this._sync();
+		}
+		upload() {
+			if (!this._config.url) return;
+			for (const item of this._items.filter(({ status }) => status === "ready" || status === "error")) this._upload(item);
+		}
+		dispose() {
+			if (!this._input) {
+				super.dispose();
+				return;
+			}
+			this._input.removeEventListener("change", this._onChange);
+			this._input.form?.removeEventListener("reset", this._onReset);
+			this._list.removeEventListener("click", this._onListClick);
+			for (const type of DRAG_OVER_EVENTS) this._element.removeEventListener(type, this._onDragOver);
+			this._element.removeEventListener("dragleave", this._onDragLeave);
+			this._element.removeEventListener("drop", this._onDrop);
+			for (const item of this._items) this._destroyItem(item);
+			this._items = [];
+			if (this._ownsList) this._list.remove();
+			this._element.classList.remove(CLASS_NAME_DRAGOVER);
+			super.dispose();
+		}
+		_addEventListeners() {
+			this._input.addEventListener("change", this._onChange);
+			this._input.form?.addEventListener("reset", this._onReset);
+			this._list.addEventListener("click", this._onListClick);
+			for (const type of DRAG_OVER_EVENTS) this._element.addEventListener(type, this._onDragOver);
+			this._element.addEventListener("dragleave", this._onDragLeave);
+			this._element.addEventListener("drop", this._onDrop);
+		}
+		_isFileDrag(event) {
+			return !this._input.disabled && Boolean(event.dataTransfer?.types.includes("Files"));
+		}
+		_validate(file) {
+			const { maxFiles, maxSize } = this._config;
+			const accept = this._config.accept ?? this._input.accept;
+			if (accept && !matchesAccept(file, accept)) return "type";
+			if (maxSize !== null && file.size > maxSize) return "size";
+			if (maxFiles !== null && this.getFiles().length >= maxFiles) return "count";
+			return null;
+		}
+		_rejectText(reason) {
+			const { maxFiles, maxSize, textInvalidType, textTooLarge, textTooMany } = this._config;
+			if (reason === "size") return textTooLarge.replace("{size}", formatSize(maxSize ?? 0));
+			return reason === "count" ? textTooMany.replace("{count}", String(maxFiles)) : textInvalidType;
+		}
+		_createItem(file, reason) {
+			const element = createElement(CLASS_NAME_ITEM);
+			const icon = createElement(CLASS_NAME_ITEM_ICON, "span");
+			const type = fileType(file.name);
+			const body = createElement(CLASS_NAME_ITEM_BODY);
+			const name = createElement(CLASS_NAME_ITEM_NAME);
+			const meta = createElement(CLASS_NAME_ITEM_META);
+			const remove = createElement(`btn-close ${CLASS_NAME_ITEM_REMOVE}`, "button");
+			let progress = null;
+			icon.setAttribute("aria-hidden", "true");
+			if (type) icon.dataset.type = type;
+			name.textContent = file.name;
+			meta.textContent = reason ? this._rejectText(reason) : formatSize(file.size);
+			remove.setAttribute("type", "button");
+			remove.setAttribute("aria-label", this._config.textRemove);
+			body.append(name, meta);
+			if (this._config.url && !reason) {
+				const track = createElement("progress progress-sm");
+				progress = createElement("progress-bar");
+				progress.setAttribute("role", "progressbar");
+				progress.setAttribute("aria-label", file.name);
+				progress.setAttribute("aria-valuemin", "0");
+				progress.setAttribute("aria-valuemax", "100");
+				track.append(progress);
+				body.append(track);
+			}
+			element.append(icon, body, remove);
+			const item = {
+				element,
+				file,
+				meta,
+				progress,
+				status: "ready",
+				xhr: null
+			};
+			this._setStatus(item, reason ? "rejected" : "ready");
+			this._setProgress(item, 0);
+			return item;
+		}
+		_setStatus(item, status) {
+			item.status = status;
+			item.element.classList.toggle(`${CLASS_NAME_ITEM}-uploading`, status === "uploading");
+			item.element.classList.toggle(`${CLASS_NAME_ITEM}-success`, status === "success");
+			item.element.classList.toggle(`${CLASS_NAME_ITEM}-error`, status === "error" || status === "rejected");
+		}
+		_setProgress(item, value) {
+			if (item.progress) {
+				item.progress.style.width = `${value}%`;
+				item.progress.setAttribute("aria-valuenow", String(Math.round(value)));
+			}
+		}
+		_destroyItem(item) {
+			const { xhr } = item;
+			item.xhr = null;
+			xhr?.abort();
+			item.element.remove();
+		}
+		_removeItem(item) {
+			this._destroyItem(item);
+			this._items = this._items.filter((candidate) => candidate !== item);
+			EventHandler.trigger(this._element, EVENT_REMOVED, { file: item.file });
+		}
+		_removeAll() {
+			for (const item of [...this._items]) this._removeItem(item);
+		}
+		_sync() {
+			if (this._config.url) {
+				this._input.value = "";
+				return;
+			}
+			const transfer = new DataTransfer();
+			for (const file of this.getFiles()) transfer.items.add(file);
+			this._input.files = transfer.files;
+		}
+		_upload(item) {
+			const { headers, method, paramName, url } = this._config;
+			if (!url) return;
+			const { file } = item;
+			const xhr = new XMLHttpRequest();
+			const formData = new FormData();
+			formData.append(paramName ?? (this._input.name || "file"), file);
+			xhr.open(method, url);
+			for (const [header, value] of Object.entries(headers ?? {})) xhr.setRequestHeader(header, value);
+			if (EventHandler.trigger(this._element, EVENT_UPLOAD, {
+				file,
+				formData,
+				xhr
+			})?.defaultPrevented) return;
+			const finish = (success) => {
+				item.xhr = null;
+				this._setStatus(item, success ? "success" : "error");
+				if (success) this._setProgress(item, 100);
+				else item.meta.textContent = this._config.textFailed;
+				EventHandler.trigger(this._element, success ? EVENT_UPLOADED : EVENT_FAILED, {
+					file,
+					xhr
+				});
+			};
+			xhr.upload.addEventListener("progress", (event) => {
+				if (event.lengthComputable) {
+					const progress = event.loaded / event.total * 100;
+					this._setProgress(item, progress);
+					EventHandler.trigger(this._element, EVENT_PROGRESS, {
+						file,
+						progress
+					});
+				}
+			});
+			xhr.addEventListener("load", () => finish(xhr.status >= 200 && xhr.status < 300));
+			for (const type of [
+				"error",
+				"timeout",
+				"abort"
+			]) xhr.addEventListener(type, () => {
+				if (item.xhr === xhr) finish(false);
+			});
+			item.xhr = xhr;
+			item.meta.textContent = formatSize(file.size);
+			this._setProgress(item, 0);
+			this._setStatus(item, "uploading");
+			xhr.send(formData);
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	registerPlugin(Dropzone, { selector: SELECTOR_DATA_TOGGLE$15 });
+	// js/src/input-mask.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Tabler input-mask.ts
+	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$26 = "input-mask";
+	var EVENT_KEY$17 = `.${`bs.${NAME$26}`}`;
+	var EVENT_ACCEPT = `accept${EVENT_KEY$17}`;
+	var EVENT_COMPLETE$1 = `complete${EVENT_KEY$17}`;
+	var ATTRIBUTE_MASK = "data-mask";
+	var ATTRIBUTE_VISIBLE = "data-mask-visible";
+	var ATTRIBUTE_PLACEHOLDER_CHAR = "data-mask-placeholder-char";
+	var ATTRIBUTE_TYPE = "data-mask-type";
+	var ATTRIBUTE_FORMAT = "data-mask-format";
+	var ATTRIBUTE_RANGES = "data-mask-ranges";
+	var NUMBER_ATTRIBUTES = {
+		scale: "number",
+		radix: "string",
+		thousandsSeparator: "string",
+		min: "number",
+		max: "number",
+		prefix: "string",
+		suffix: "string",
+		padFractionalZeros: "boolean"
+	};
+	var SELECTOR_DATA_MASK = `[${ATTRIBUTE_MASK}], [${ATTRIBUTE_TYPE}="number"], [${ATTRIBUTE_TYPE}="date"]`;
+	var ESCAPE = "\\";
+	var TOKENS = {
+		"0": /\d/,
+		"a": /\p{L}/u,
+		"*": /./
+	};
+	var Default$23 = {
+		mask: "",
+		lazy: true,
+		placeholderChar: "_",
+		tokens: {}
+	};
+	var DefaultType$23 = {
+		mask: "(string|function|regexp|object|array)",
+		lazy: "boolean",
+		placeholderChar: "string",
+		tokens: "object",
+		type: "(string|undefined)",
+		scale: "(number|undefined)",
+		radix: "(string|undefined)",
+		thousandsSeparator: "(string|undefined)",
+		mapToRadix: "(array|undefined)",
+		min: "(number|undefined)",
+		max: "(number|undefined)",
+		prefix: "(string|undefined)",
+		suffix: "(string|undefined)",
+		padFractionalZeros: "(boolean|undefined)",
+		format: "(string|undefined)",
+		ranges: "(array|undefined)"
+	};
+	var isLegacyMask = (mask) => typeof mask !== "string" && (typeof mask !== "function" || mask === Number || mask === Date);
+	var parse = (mask, tokens) => {
+		const slots = [];
+		for (let i = 0; i < mask.length; i++) {
+			const char = mask[i];
+			if (char === ESCAPE && i + 1 < mask.length) slots.push({
+				token: null,
+				char: mask[++i]
+			});
+			else slots.push({
+				token: tokens[char] ?? null,
+				char
+			});
+		}
+		return slots;
+	};
+	var numberOptions = (config) => {
+		const radix = config.radix ?? ".";
+		const thousandsSeparator = config.thousandsSeparator ?? "";
+		const mapToRadix = config.mapToRadix ?? [radix === "." ? "," : "."];
+		return {
+			scale: config.scale ?? 2,
+			radix,
+			thousandsSeparator,
+			radixChars: [radix, ...mapToRadix.filter((char) => char !== thousandsSeparator)],
+			min: config.min ?? null,
+			max: config.max ?? null,
+			prefix: config.prefix ?? "",
+			suffix: config.suffix ?? "",
+			pad: config.padFractionalZeros ?? false
+		};
+	};
+	var stripAffixes = (text, o) => {
+		let out = text;
+		for (const [affix, at] of [[o.prefix, o.prefix ? out.indexOf(o.prefix) : -1], [o.suffix, o.suffix ? out.lastIndexOf(o.suffix) : -1]]) if (at > -1) out = out.slice(0, at) + "\0".repeat(affix.length) + out.slice(at + affix.length);
+		return out;
+	};
+	var scanNumber = (text, o, final = false) => {
+		const signed = o.min === null || o.min < 0;
+		let sign = "";
+		let int = "";
+		let frac = "";
+		let radix = false;
+		const body = stripAffixes(text, o);
+		const mapped = o.radixChars.filter((char) => char !== o.radix);
+		const mappedIsRadix = !body.includes(o.radix) && [...body].filter((char) => mapped.includes(char)).length <= 1;
+		for (const char of body) if (char >= "0" && char <= "9") {
+			if (!radix) int += char;
+			else if (frac.length < o.scale) frac += char;
+		} else if (char === "-" && signed && !int && !radix) sign = "-";
+		else if (!radix && o.scale > 0 && o.radixChars.includes(char) && (char === o.radix || mappedIsRadix)) radix = true;
+		int = int.replace(/^0+(?=\d)/, "");
+		if (radix && !int) int = "0";
+		let canon = sign + int + (radix ? `.${frac}` : "");
+		const value = parseFloat(canon);
+		if (o.max !== null && value > (final ? o.max : Math.max(o.max, 0))) canon = String(o.max);
+		else if (o.min !== null && value < (final ? o.min : Math.min(o.min, 0))) canon = String(o.min);
+		if (final) {
+			canon = /\d/.test(canon) ? canon.replace(/\.$/, "") : "";
+			if (parseFloat(canon) === 0) canon = canon.replace("-", "");
+			if (o.pad && o.scale > 0 && /\d/.test(canon)) {
+				const [whole, decimals = ""] = canon.split(".");
+				canon = `${whole}.${decimals.padEnd(o.scale, "0")}`;
+			}
+		}
+		return canon;
+	};
+	var displayNumber = (canon, o) => {
+		const body = canon.replace("-", "");
+		if (!body) return canon;
+		const [int, frac] = body.split(".");
+		const grouped = o.thousandsSeparator ? int.replace(/\B(?=(\d{3})+(?!\d))/g, () => o.thousandsSeparator) : int;
+		return `${canon.startsWith("-") ? "-" : ""}${o.prefix}${grouped}${frac === void 0 ? "" : o.radix + frac}${o.suffix}`;
+	};
+	var DATE_PARTS = {
+		YYYY: {
+			length: 4,
+			min: 1,
+			max: 9999,
+			kind: "Y"
+		},
+		MM: {
+			length: 2,
+			min: 1,
+			max: 12,
+			kind: "M"
+		},
+		DD: {
+			length: 2,
+			min: 1,
+			max: 31,
+			kind: "D"
+		},
+		HH: {
+			length: 2,
+			min: 0,
+			max: 23,
+			kind: ""
+		},
+		mm: {
+			length: 2,
+			min: 0,
+			max: 59,
+			kind: ""
+		},
+		ss: {
+			length: 2,
+			min: 0,
+			max: 59,
+			kind: ""
+		}
+	};
+	var DAYS_IN_MONTH = [
+		31,
+		29,
+		31,
+		30,
+		31,
+		30,
+		31,
+		31,
+		30,
+		31,
+		30,
+		31
+	];
+	var isLeapYear = (year) => year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
+	var parseDateFormat = (format) => {
+		const segments = [];
+		return {
+			mask: format.replace(/YYYY|MM|DD|HH|mm|ss/g, (part) => {
+				segments.push(DATE_PARTS[part]);
+				return "0".repeat(part.length);
+			}),
+			segments
+		};
+	};
+	var segmentsFromRanges = (slots, ranges) => {
+		const lengths = [];
+		let run = 0;
+		for (const slot of slots) if (slot.token) run++;
+		else if (run) {
+			lengths.push(run);
+			run = 0;
+		}
+		if (run) lengths.push(run);
+		return ranges.slice(0, lengths.length).map(([min, max], i) => ({
+			length: lengths[i],
+			min,
+			max,
+			kind: ""
+		}));
+	};
+	var fixSegments = (digits, segments, pad = true) => {
+		const parts = [];
+		let rest = digits;
+		for (const { length, min, max } of segments) {
+			if (!rest) break;
+			if (pad && length > 1 && Number(rest[0]) * 10 ** (length - 1) > max) rest = `0${rest}`;
+			let part = rest.slice(0, length);
+			rest = rest.slice(length);
+			if (part.length < length) part = Number(part) * 10 ** (length - part.length) > max ? `0${part}` : part;
+			else {
+				const value = Number(part);
+				part = value > max ? String(max).padStart(length, "0") : value < min ? String(min).padStart(length, "0") : part;
+			}
+			parts.push(part);
+		}
+		const day = segments.findIndex((segment) => segment.kind === "D");
+		const month = segments.findIndex((segment) => segment.kind === "M");
+		const year = segments.findIndex((segment) => segment.kind === "Y");
+		if (day > -1 && month > -1 && parts[day]?.length === segments[day].length && parts[month]?.length === segments[month].length) {
+			const common = year > -1 && parts[year]?.length === 4 && !isLeapYear(Number(parts[year]));
+			const days = Number(parts[month]) === 2 && common ? 28 : DAYS_IN_MONTH[Number(parts[month]) - 1];
+			if (Number(parts[day]) > days) parts[day] = String(days);
+		}
+		return parts.join("") + rest;
+	};
+	/**
+	* Class definition
+	*
+	* A native input mask. Pattern characters: `0` a digit, `a` a letter, `*` any
+	* character; `\` makes the next one a literal. Add more with the `tokens` option.
+	* With `type: 'number'` it formats a number instead.
+	*/
+	var InputMask = class extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._legacy = null;
+			this._unmasked = "";
+			this._complete = false;
+			this._number = null;
+			this._mask = "";
+			this._segments = [];
+			this._offFormReset = null;
+			this._onBlur = () => this._finish();
+			this._onInput = (event) => this._handleInput(event);
+			if (!this._element) return;
+			this._offFormReset = onFormReset((form) => form === this._element.form, () => this.update());
+			if (this._config.type === "number") {
+				this._number = numberOptions(this._config);
+				this._listen();
+				this._element.addEventListener("blur", this._onBlur);
+				this._element.inputMode ||= "decimal";
+				this.update();
+				return;
+			}
+			this._mask = this._config.mask;
+			if (this._config.type === "date") {
+				const { mask, segments } = parseDateFormat(this._config.format ?? "DD/MM/YYYY");
+				this._mask = mask;
+				this._segments = segments;
+			}
+			if (!this._mask) return;
+			const native = Boolean(this._config.type || this._config.ranges) || Object.keys(this._config.tokens).length > 0;
+			if (isLegacyMask(this._config.mask) || window.IMask && !native) {
+				if (window.IMask) this._legacy = new window.IMask(this._element, { ...this._config });
+				else {
+					this._mask = "";
+					console.warn("Tabler InputMask: only string and function masks are supported without IMask.");
+				}
+				return;
+			}
+			if (this._config.ranges && typeof this._mask === "string") this._segments = segmentsFromRanges(parse(this._mask, {
+				...TOKENS,
+				...this._config.tokens
+			}), this._config.ranges);
+			this._listen();
+			this.update();
+		}
+		static get Default() {
+			return Default$23;
+		}
+		static get DefaultType() {
+			return DefaultType$23;
+		}
+		static get NAME() {
+			return NAME$26;
+		}
+		/** The value as shown in the input, with the literals. */
+		get value() {
+			return this._legacy ? this._legacy.value : this._element.value;
+		}
+		/** Only what the user typed, without the literals and the placeholders. */
+		get unmaskedValue() {
+			return this._legacy ? this._legacy.unmaskedValue : this._unmasked;
+		}
+		set unmaskedValue(value) {
+			if (this._legacy) this._legacy.unmaskedValue = value;
+			else if (this._number) {
+				this._unmasked = scanNumber(String(value).replace(".", this._number.radix), this._number, true);
+				this._element.value = displayNumber(this._unmasked, this._number);
+			} else if (this._mask) {
+				this._element.value = this._format(String(value)).text;
+				this.update();
+			}
+		}
+		/** `true` when every slot of the mask is filled. */
+		get isComplete() {
+			return this._complete;
+		}
+		get mask() {
+			return this._legacy ?? (this._mask || this._number ? this : null);
+		}
+		/** Re-applies the mask after the value was changed from code. */
+		update() {
+			if (this._legacy) {
+				this._legacy.updateValue();
+				return;
+			}
+			if (!this._mask && !this._number) return;
+			this._unmasked = this._extract(this._element.value).unmasked;
+			this._render(this._unmasked, null);
+		}
+		updateValue() {
+			this.update();
+		}
+		destroy() {
+			this.dispose();
+		}
+		dispose() {
+			this._offFormReset?.();
+			this._legacy?.destroy();
+			this._element.removeEventListener("input", this._onInput);
+			this._element.removeEventListener("compositionend", this._onInput);
+			this._element.removeEventListener("blur", this._onBlur);
+			super.dispose();
+		}
+		_listen() {
+			this._element.addEventListener("input", this._onInput);
+			this._element.addEventListener("compositionend", this._onInput);
+		}
+		_keepAffixes(value, caret) {
+			const o = this._number;
+			const text = displayNumber(this._unmasked, o);
+			const end = caret + text.length - value.length;
+			const prefix = o.prefix ? text.indexOf(o.prefix) : -1;
+			const suffix = o.suffix && text.endsWith(o.suffix) ? text.length - o.suffix.length : -1;
+			if (end <= caret || value.slice(0, caret) !== text.slice(0, caret) || value.slice(caret) !== text.slice(end)) return value;
+			return suffix > -1 && caret >= suffix || prefix > -1 && caret >= prefix && end <= prefix + o.prefix.length ? text : value;
+		}
+		_slots(unmasked) {
+			const mask = this._mask;
+			return parse(typeof mask === "function" ? mask(unmasked) : mask, {
+				...TOKENS,
+				...this._config.tokens
+			});
+		}
+		_align(raw, caret) {
+			const none = {
+				raw,
+				caret,
+				single: -1,
+				fixed: false
+			};
+			const { text, ends } = this._format(this._unmasked);
+			const start = text.length - (raw.length - caret);
+			if (start < 0 || raw.slice(caret) !== text.slice(start)) return none;
+			let from = 0;
+			while (from < start && from < caret && raw[from] === text[from]) from++;
+			const slots = this._slots(this._unmasked);
+			if (this._segments.length && (ends[ends.length - 1] ?? 0) > start) {
+				const chars = text.split("");
+				let at = from;
+				for (let i = from; i < start; i++) if (ends.includes(i + 1)) chars[i] = "0";
+				for (const char of raw.slice(from, caret)) {
+					while (at < slots.length && !slots[at].token) at++;
+					if (!slots[at]?.token?.test(char)) continue;
+					if (!slots[at - 1]?.token) {
+						const segment = this._segments[slots.slice(0, at).filter((slot, i) => slot.token && !slots[i - 1]?.token).length];
+						if (segment && segment.length > 1 && slots[at + 1]?.token && Number(char) * 10 ** (segment.length - 1) > segment.max) chars[at++] = "0";
+					}
+					chars[at++] = char;
+				}
+				return {
+					raw: chars.join(""),
+					caret: at,
+					single: -1,
+					fixed: true
+				};
+			}
+			if (from === caret) return none;
+			let to = from;
+			while (to < slots.length && !slots[to].token) to++;
+			return {
+				raw: raw.slice(0, caret) + text.slice(Math.max(start, to)),
+				caret,
+				single: caret - from === 1 ? from : -1,
+				fixed: false
+			};
+		}
+		_extract(raw, caret = null, single = -1, fixed = false) {
+			if (this._number) {
+				const o = this._number;
+				const before = caret === null ? null : stripAffixes(raw, o).slice(0, caret);
+				const kept = before === null ? null : [...before].filter((char) => /[\d-]/.test(char) || o.radixChars.includes(char));
+				const zero = kept !== null && o.scale > 0 && o.radixChars.includes(kept.find((char) => char !== "-") ?? "");
+				return {
+					unmasked: scanNumber(raw, o),
+					count: kept === null ? null : kept.length + (zero ? 1 : 0)
+				};
+			}
+			const blank = this._config.lazy ? null : this._config.placeholderChar;
+			let slots = this._slots(this._unmasked);
+			let unmasked = "";
+			let count = null;
+			let position = 0;
+			for (let i = 0; i <= raw.length; i++) {
+				if (i === caret) count = unmasked.length;
+				const char = raw[i];
+				if (char === void 0) break;
+				if (i === single) {
+					let next = position;
+					while (next < slots.length && !slots[next].token) next++;
+					if (char !== blank && slots[next]?.token?.test(char)) {
+						unmasked += char;
+						position = next + 1;
+						slots = this._slots(unmasked);
+						continue;
+					}
+				}
+				while (position < slots.length && !slots[position].token && slots[position].char !== char) position++;
+				if (position >= slots.length) break;
+				const { token } = slots[position];
+				if (!token) {
+					position++;
+					continue;
+				}
+				if (char !== blank && token.test(char)) {
+					unmasked += char;
+					position++;
+					slots = this._slots(unmasked);
+				}
+			}
+			if (this._segments.length) {
+				const digits = fixSegments(unmasked, this._segments, !fixed).slice(0, slots.filter((slot) => slot.token).length);
+				if (count !== null) count = count === unmasked.length ? digits.length : Math.min(digits.length, count + digits.length - unmasked.length);
+				unmasked = digits;
+			}
+			return {
+				unmasked,
+				count
+			};
+		}
+		_format(unmasked) {
+			if (this._number) {
+				const text = displayNumber(unmasked, this._number);
+				const body = stripAffixes(text, this._number);
+				const ends = [];
+				for (let i = 0; i < body.length; i++) if (/[\d-]/.test(body[i]) || this._number.radixChars.includes(body[i])) ends.push(i + 1);
+				return {
+					text,
+					ends,
+					complete: false
+				};
+			}
+			const slots = this._slots(unmasked);
+			const { lazy, placeholderChar } = this._config;
+			const ends = [];
+			let text = "";
+			let used = 0;
+			let complete = true;
+			for (const slot of slots) {
+				if (!slot.token) {
+					if (!lazy || used < unmasked.length) text += slot.char;
+					continue;
+				}
+				if (used < unmasked.length) {
+					text += unmasked[used++];
+					ends.push(text.length);
+				} else {
+					complete = false;
+					if (lazy) break;
+					text += placeholderChar;
+				}
+			}
+			return {
+				text,
+				ends,
+				complete: complete && slots.some((slot) => slot.token)
+			};
+		}
+		_render(unmasked, typed) {
+			const { text, ends, complete } = this._format(unmasked);
+			if (text !== this._element.value) this._element.value = text;
+			if (typed !== null && document.activeElement === this._element && this._element.selectionStart !== null) {
+				const caret = typed === 0 ? 0 : ends[Math.min(typed, ends.length) - 1] ?? text.length;
+				this._element.setSelectionRange(caret, caret);
+			}
+			if (complete !== this._complete) {
+				this._complete = complete;
+				if (complete) EventHandler.trigger(this._element, EVENT_COMPLETE$1, {
+					value: text,
+					unmaskedValue: unmasked
+				});
+			}
+		}
+		_handleInput(event) {
+			if (event.isComposing) return;
+			const deleting = (event.inputType ?? "").startsWith("delete");
+			const value = this._element.value;
+			const position = this._element.selectionStart ?? value.length;
+			const previous = this._unmasked;
+			const { raw, caret, single, fixed } = this._number ? {
+				raw: deleting ? this._keepAffixes(value, position) : value,
+				caret: position,
+				single: -1,
+				fixed: false
+			} : this._align(value, position);
+			let { unmasked, count } = this._extract(raw, caret, single, fixed);
+			let typed = count ?? unmasked.length;
+			if (!fixed && unmasked === previous && deleting && typed > 0) {
+				const at = event.inputType === "deleteContentForward" ? typed : typed - 1;
+				if (at < unmasked.length) {
+					unmasked = unmasked.slice(0, at) + unmasked.slice(at + 1);
+					if (this._number) unmasked = scanNumber(unmasked.replace(".", this._number.radix), this._number);
+					typed = at;
+				}
+			}
+			this._unmasked = unmasked;
+			this._render(unmasked, typed);
+			if (unmasked !== previous) EventHandler.trigger(this._element, EVENT_ACCEPT, {
+				value: this._element.value,
+				unmaskedValue: unmasked
+			});
+		}
+		_finish() {
+			if (!this._number) return;
+			this._unmasked = scanNumber(this._element.value, this._number, true);
+			this._element.value = displayNumber(this._unmasked, this._number);
+		}
+		_mergeConfigObj(config, element) {
+			const dataOptions = {};
+			const mask = element?.getAttribute(ATTRIBUTE_MASK);
+			const placeholderChar = element?.getAttribute(ATTRIBUTE_PLACEHOLDER_CHAR);
+			if (mask) dataOptions.mask = mask;
+			if (placeholderChar) dataOptions.placeholderChar = placeholderChar;
+			if (element?.getAttribute(ATTRIBUTE_TYPE) === "number") {
+				dataOptions.type = "number";
+				for (const [name, type] of Object.entries(NUMBER_ATTRIBUTES)) {
+					const value = element.getAttribute(`data-mask-${name.replace(/[A-Z]/g, (char) => `-${char.toLowerCase()}`)}`);
+					if (value !== null) dataOptions[name] = type === "number" ? Number(value) : type === "boolean" ? value !== "false" : value;
+				}
+			}
+			if (element?.getAttribute(ATTRIBUTE_TYPE) === "date" || element?.getAttribute(ATTRIBUTE_TYPE) === "pattern") dataOptions.type = element.getAttribute(ATTRIBUTE_TYPE);
+			const format = element?.getAttribute(ATTRIBUTE_FORMAT);
+			const ranges = element?.getAttribute(ATTRIBUTE_RANGES);
+			if (format) dataOptions.format = format;
+			if (ranges) dataOptions.ranges = ranges.split(/[\s,]+/).map((range) => range.split("-").map(Number));
+			if (element?.hasAttribute(ATTRIBUTE_VISIBLE)) dataOptions.lazy = element.getAttribute(ATTRIBUTE_VISIBLE) === "false";
+			return super._mergeConfigObj({
+				...dataOptions,
+				...config
+			}, element);
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	registerPlugin(InputMask, { selector: SELECTOR_DATA_MASK });
+	// js/src/bootstrap/alert.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap alert.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var NAME$25 = "alert";
+	var EVENT_KEY$16 = `.bs.alert`;
+	var EVENT_CLOSE = `close${EVENT_KEY$16}`;
+	var EVENT_CLOSED = `closed${EVENT_KEY$16}`;
+	var CLASS_NAME_FADE$5 = "fade";
+	var CLASS_NAME_SHOW$9 = "show";
+	var Alert = class Alert extends BaseComponent {
+		static get NAME() {
+			return NAME$25;
+		}
+		close() {
+			if (EventHandler.trigger(this._element, EVENT_CLOSE)?.defaultPrevented) return resolved();
+			this._element.classList.remove(CLASS_NAME_SHOW$9);
+			const isAnimated = this._element.classList.contains(CLASS_NAME_FADE$5);
+			return this._queueCallback(() => this._destroyElement(), this._element, isAnimated);
+		}
+		_destroyElement() {
+			this._element.remove();
+			EventHandler.trigger(this._element, EVENT_CLOSED);
+			this.dispose();
+		}
+		static jQueryInterface(config) {
+			return this.each(function() {
+				const data = Alert.getOrCreateInstance(this);
+				if (typeof config !== "string") return;
+				if (data[config] === void 0 || config.startsWith("_") || config === "constructor") throw new TypeError(`No method named "${config}"`);
+				data[config](this);
+			});
+		}
+	};
+	enableDismissTrigger(Alert, "close");
+	defineJQueryPlugin(Alert);
+	// js/src/bootstrap/button.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap button.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var NAME$24 = "button";
+	var EVENT_KEY$15 = `.bs.button`;
+	var DATA_API_KEY$5 = ".data-api";
+	var CLASS_NAME_ACTIVE$6 = "active";
+	var SELECTOR_DATA_TOGGLE$14 = "[data-bs-toggle=\"button\"], [data-tblr-toggle=\"button\"]";
+	var EVENT_CLICK_DATA_API$6 = `click${EVENT_KEY$15}${DATA_API_KEY$5}`;
+	var Button = class Button extends BaseComponent {
+		static get NAME() {
+			return NAME$24;
+		}
+		toggle() {
+			this._element.setAttribute("aria-pressed", String(this._element.classList.toggle(CLASS_NAME_ACTIVE$6)));
+		}
+		static jQueryInterface(config) {
+			return this.each(function() {
+				const data = Button.getOrCreateInstance(this);
+				if (config === "toggle") data.toggle();
+			});
+		}
+	};
+	EventHandler.on(document, EVENT_CLICK_DATA_API$6, SELECTOR_DATA_TOGGLE$14, (event) => {
+		event.preventDefault();
+		const target = event.target?.closest(SELECTOR_DATA_TOGGLE$14);
+		if (!target) return;
+		Button.getOrCreateInstance(target).toggle();
+	});
+	var initPressedState = () => {
+		for (const element of document.querySelectorAll(SELECTOR_DATA_TOGGLE$14)) if (!element.hasAttribute("aria-pressed")) element.setAttribute("aria-pressed", String(element.classList.contains(CLASS_NAME_ACTIVE$6)));
+	};
+	onDOMContentLoaded(initPressedState);
+	defineJQueryPlugin(Button);
+	// js/src/bootstrap/util/swipe.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap util/swipe.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var NAME$23 = "swipe";
+	var EVENT_KEY$14 = ".bs.swipe";
+	var EVENT_TOUCHSTART = `touchstart${EVENT_KEY$14}`;
+	var EVENT_TOUCHMOVE = `touchmove${EVENT_KEY$14}`;
+	var EVENT_TOUCHEND = `touchend${EVENT_KEY$14}`;
+	var EVENT_POINTERDOWN = `pointerdown${EVENT_KEY$14}`;
+	var EVENT_POINTERUP = `pointerup${EVENT_KEY$14}`;
+	var POINTER_TYPE_TOUCH = "touch";
+	var POINTER_TYPE_PEN = "pen";
+	var CLASS_NAME_POINTER_EVENT = "pointer-event";
+	var SWIPE_THRESHOLD = 40;
+	var Default$22 = {
+		endCallback: null,
+		leftCallback: null,
+		rightCallback: null,
+		upCallback: null,
+		downCallback: null
+	};
+	var DefaultType$22 = {
+		endCallback: "(function|null)",
+		leftCallback: "(function|null)",
+		rightCallback: "(function|null)",
+		upCallback: "(function|null)",
+		downCallback: "(function|null)"
+	};
+	var Swipe = class Swipe extends Config {
+		constructor(element, config) {
+			super();
+			this._element = element;
+			if (!element || !Swipe.isSupported()) return;
+			this._config = this._getConfig(config);
+			this._deltaX = 0;
+			this._deltaY = 0;
+			this._supportPointerEvents = Boolean(window.PointerEvent);
+			this._initEvents();
+		}
+		static get Default() {
+			return Default$22;
+		}
+		static get DefaultType() {
+			return DefaultType$22;
+		}
+		static get NAME() {
+			return NAME$23;
+		}
+		dispose() {
+			EventHandler.off(this._element, EVENT_KEY$14);
+		}
+		_start(event) {
+			if (!this._supportPointerEvents) {
+				this._deltaX = event.touches[0].clientX;
+				this._deltaY = event.touches[0].clientY;
+				return;
+			}
+			if (this._eventIsPointerPenTouch(event)) {
+				this._deltaX = event.clientX;
+				this._deltaY = event.clientY;
+			}
+		}
+		_end(event) {
+			if (this._eventIsPointerPenTouch(event)) {
+				this._deltaX = event.clientX - this._deltaX;
+				this._deltaY = event.clientY - this._deltaY;
+			}
+			this._handleSwipe();
+			execute(this._config.endCallback);
+		}
+		_move(event) {
+			const multiTouch = event.touches && event.touches.length > 1;
+			this._deltaX = multiTouch ? 0 : event.touches[0].clientX - this._deltaX;
+			this._deltaY = multiTouch ? 0 : event.touches[0].clientY - this._deltaY;
+		}
+		_handleSwipe() {
+			const absDeltaX = Math.abs(this._deltaX);
+			const absDeltaY = Math.abs(this._deltaY);
+			if (absDeltaY > SWIPE_THRESHOLD && absDeltaY > absDeltaX && (this._config.upCallback || this._config.downCallback)) {
+				const verticalDirection = this._deltaY > 0;
+				this._deltaX = 0;
+				this._deltaY = 0;
+				execute(verticalDirection ? this._config.downCallback : this._config.upCallback);
+				return;
+			}
+			if (absDeltaX <= SWIPE_THRESHOLD) return;
+			const direction = absDeltaX / this._deltaX;
+			this._deltaX = 0;
+			this._deltaY = 0;
+			if (!direction) return;
+			execute(direction > 0 ? this._config.rightCallback : this._config.leftCallback);
+		}
+		_initEvents() {
+			if (this._supportPointerEvents) {
+				EventHandler.on(this._element, EVENT_POINTERDOWN, (event) => this._start(event));
+				EventHandler.on(this._element, EVENT_POINTERUP, (event) => this._end(event));
+				this._element.classList.add(CLASS_NAME_POINTER_EVENT);
+			} else {
+				EventHandler.on(this._element, EVENT_TOUCHSTART, (event) => this._start(event));
+				EventHandler.on(this._element, EVENT_TOUCHMOVE, (event) => this._move(event));
+				EventHandler.on(this._element, EVENT_TOUCHEND, (event) => this._end(event));
+			}
+		}
+		_eventIsPointerPenTouch(event) {
+			return this._supportPointerEvents && (event.pointerType === POINTER_TYPE_PEN || event.pointerType === POINTER_TYPE_TOUCH);
+		}
+		static isSupported() {
+			return "ontouchstart" in document.documentElement || navigator.maxTouchPoints > 0;
+		}
+	};
+	// js/src/bootstrap/carousel.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap carousel.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var NAME$22 = "carousel";
+	var EVENT_KEY$13 = `.bs.carousel`;
+	var DATA_API_KEY$4 = ".data-api";
+	var ARROW_LEFT_KEY$1 = "ArrowLeft";
+	var ARROW_RIGHT_KEY$1 = "ArrowRight";
+	var TOUCHEVENT_COMPAT_WAIT = 500;
+	var ORDER_NEXT = "next";
+	var ORDER_PREV = "prev";
+	var DIRECTION_LEFT = "left";
+	var DIRECTION_RIGHT = "right";
+	var EVENT_SLIDE = `slide${EVENT_KEY$13}`;
+	var EVENT_SLID = `slid${EVENT_KEY$13}`;
+	var EVENT_KEYDOWN$2 = `keydown${EVENT_KEY$13}`;
+	var EVENT_MOUSEENTER$1 = `mouseenter${EVENT_KEY$13}`;
+	var EVENT_MOUSELEAVE$1 = `mouseleave${EVENT_KEY$13}`;
+	var EVENT_DRAG_START = `dragstart${EVENT_KEY$13}`;
+	var EVENT_CLICK_DATA_API$5 = `click${EVENT_KEY$13}${DATA_API_KEY$4}`;
+	var CLASS_NAME_CAROUSEL = "carousel";
+	var CLASS_NAME_ACTIVE$5 = "active";
+	var CLASS_NAME_SLIDE = "slide";
+	var CLASS_NAME_END = "carousel-item-end";
+	var CLASS_NAME_START = "carousel-item-start";
+	var CLASS_NAME_NEXT = "carousel-item-next";
+	var CLASS_NAME_PREV = "carousel-item-prev";
+	var SELECTOR_ACTIVE = ".active";
+	var SELECTOR_ITEM = ".carousel-item";
+	var SELECTOR_ACTIVE_ITEM = ".active.carousel-item";
+	var SELECTOR_ITEM_IMG = ".carousel-item img";
+	var SELECTOR_INDICATORS = ".carousel-indicators";
+	var SELECTOR_DATA_SLIDE = "[data-bs-slide], [data-bs-slide-to], [data-tblr-slide], [data-tblr-slide-to]";
+	var SELECTOR_DATA_RIDE = "[data-bs-ride=\"carousel\"], [data-tblr-ride=\"carousel\"]";
+	var KEY_TO_DIRECTION = {
+		[ARROW_LEFT_KEY$1]: DIRECTION_RIGHT,
+		[ARROW_RIGHT_KEY$1]: DIRECTION_LEFT
+	};
+	var Default$21 = {
+		interval: 5e3,
+		keyboard: true,
+		pause: "hover",
+		ride: false,
+		touch: true,
+		wrap: true
+	};
+	var DefaultType$21 = {
+		interval: "(number|boolean)",
+		keyboard: "boolean",
+		pause: "(string|boolean)",
+		ride: "(boolean|string)",
+		touch: "boolean",
+		wrap: "boolean"
+	};
+	var Carousel = class Carousel extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._interval = null;
+			this._activeElement = null;
+			this._isSliding = false;
+			this.touchTimeout = null;
+			this._swipeHelper = null;
+			this._indicatorsElement = SelectorEngine.findOne(SELECTOR_INDICATORS, this._element);
+			this._addEventListeners();
+			if (this._config.ride === CLASS_NAME_CAROUSEL) this.cycle();
+		}
+		static get Default() {
+			return Default$21;
+		}
+		static get DefaultType() {
+			return DefaultType$21;
+		}
+		static get NAME() {
+			return NAME$22;
+		}
+		next() {
+			this._slide(ORDER_NEXT);
+		}
+		nextWhenVisible() {
+			if (!document.hidden && isVisible(this._element)) this.next();
+		}
+		prev() {
+			this._slide(ORDER_PREV);
+		}
+		pause() {
+			if (this._isSliding) triggerTransitionEnd(this._element);
+			this._clearInterval();
+		}
+		cycle() {
+			this._clearInterval();
+			this._updateInterval();
+			if (!this._config.interval) return;
+			this._interval = setInterval(() => this.nextWhenVisible(), this._config.interval);
+		}
+		_maybeEnableCycle() {
+			if (!this._config.ride) return;
+			if (this._isSliding) {
+				EventHandler.one(this._element, EVENT_SLID, () => this.cycle());
+				return;
+			}
+			this.cycle();
+		}
+		to(index) {
+			const items = this._getItems();
+			if (index > items.length - 1 || index < 0) return;
+			if (this._isSliding) {
+				EventHandler.one(this._element, EVENT_SLID, () => this.to(index));
+				return;
+			}
+			const activeIndex = this._getItemIndex(this._getActive());
+			if (activeIndex === index) return;
+			const order = index > activeIndex ? ORDER_NEXT : ORDER_PREV;
+			this._slide(order, items[index]);
+		}
+		dispose() {
+			this._clearInterval();
+			if (this.touchTimeout) clearTimeout(this.touchTimeout);
+			if (this._swipeHelper) this._swipeHelper.dispose();
+			for (const img of SelectorEngine.find(SELECTOR_ITEM_IMG, this._element)) EventHandler.off(img, EVENT_DRAG_START);
+			super.dispose();
+		}
+		_configAfterMerge(config) {
+			config.defaultInterval = config.interval;
+			return config;
+		}
+		_addEventListeners() {
+			if (this._config.keyboard) EventHandler.on(this._element, EVENT_KEYDOWN$2, (event) => this._keydown(event));
+			if (this._config.pause === "hover") {
+				EventHandler.on(this._element, EVENT_MOUSEENTER$1, () => this.pause());
+				EventHandler.on(this._element, EVENT_MOUSELEAVE$1, () => this._maybeEnableCycle());
+			}
+			if (this._config.touch && Swipe.isSupported()) this._addTouchEventListeners();
+		}
+		_addTouchEventListeners() {
+			for (const img of SelectorEngine.find(SELECTOR_ITEM_IMG, this._element)) EventHandler.on(img, EVENT_DRAG_START, (event) => event.preventDefault());
+			const endCallBack = () => {
+				if (this._config.pause !== "hover") return;
+				this.pause();
+				if (this.touchTimeout) clearTimeout(this.touchTimeout);
+				this.touchTimeout = setTimeout(() => this._maybeEnableCycle(), TOUCHEVENT_COMPAT_WAIT + this._config.interval);
+			};
+			const swipeConfig = {
+				leftCallback: () => this._slide(this._directionToOrder(DIRECTION_LEFT)),
+				rightCallback: () => this._slide(this._directionToOrder(DIRECTION_RIGHT)),
+				endCallback: endCallBack
+			};
+			this._swipeHelper = new Swipe(this._element, swipeConfig);
+		}
+		_keydown(event) {
+			if (/input|textarea/i.test(event.target.tagName)) return;
+			const direction = KEY_TO_DIRECTION[event.key];
+			if (direction) {
+				event.preventDefault();
+				this._slide(this._directionToOrder(direction));
+			}
+		}
+		_getItemIndex(element) {
+			return this._getItems().indexOf(element);
+		}
+		_setActiveIndicatorElement(index) {
+			if (!this._indicatorsElement) return;
+			const activeIndicator = SelectorEngine.findOne(SELECTOR_ACTIVE, this._indicatorsElement);
+			activeIndicator?.classList.remove(CLASS_NAME_ACTIVE$5);
+			activeIndicator?.removeAttribute("aria-current");
+			const newActiveIndicator = SelectorEngine.findOne(`[data-bs-slide-to="${index}"], [data-tblr-slide-to="${index}"]`, this._indicatorsElement);
+			if (newActiveIndicator) {
+				newActiveIndicator.classList.add(CLASS_NAME_ACTIVE$5);
+				newActiveIndicator.setAttribute("aria-current", "true");
+			}
+		}
+		_updateInterval() {
+			const element = this._activeElement || this._getActive();
+			if (!element) return;
+			const elementInterval = Number.parseInt(element.getAttribute("data-bs-interval") || element.getAttribute("data-tblr-interval") || "", 10);
+			this._config.interval = elementInterval || (this._config.defaultInterval ?? this._config.interval);
+		}
+		_slide(order, element = null) {
+			if (this._isSliding) return;
+			const activeElement = this._getActive();
+			const isNext = order === ORDER_NEXT;
+			const nextElement = element || getNextActiveElement(this._getItems(), activeElement, isNext, this._config.wrap);
+			if (nextElement === activeElement) return;
+			const nextElementIndex = this._getItemIndex(nextElement);
+			const triggerEvent = (eventName) => {
+				return EventHandler.trigger(this._element, eventName, {
+					relatedTarget: nextElement,
+					direction: this._orderToDirection(order),
+					from: this._getItemIndex(activeElement),
+					to: nextElementIndex
+				});
+			};
+			if (triggerEvent(EVENT_SLIDE)?.defaultPrevented) return;
+			if (!activeElement || !nextElement) return;
+			const isCycling = Boolean(this._interval);
+			this.pause();
+			this._isSliding = true;
+			this._setActiveIndicatorElement(nextElementIndex);
+			this._activeElement = nextElement;
+			const directionalClassName = isNext ? CLASS_NAME_START : CLASS_NAME_END;
+			const orderClassName = isNext ? CLASS_NAME_NEXT : CLASS_NAME_PREV;
+			nextElement.classList.add(orderClassName);
+			reflow(nextElement);
+			activeElement.classList.add(directionalClassName);
+			nextElement.classList.add(directionalClassName);
+			const completeCallBack = () => {
+				nextElement.classList.remove(directionalClassName, orderClassName);
+				nextElement.classList.add(CLASS_NAME_ACTIVE$5);
+				activeElement.classList.remove(CLASS_NAME_ACTIVE$5, orderClassName, directionalClassName);
+				this._isSliding = false;
+				triggerEvent(EVENT_SLID);
+			};
+			this._queueCallback(completeCallBack, activeElement, this._isAnimated());
+			if (isCycling) this.cycle();
+		}
+		_isAnimated() {
+			return this._element.classList.contains(CLASS_NAME_SLIDE);
+		}
+		_getActive() {
+			return SelectorEngine.findOne(SELECTOR_ACTIVE_ITEM, this._element);
+		}
+		_getItems() {
+			return SelectorEngine.find(SELECTOR_ITEM, this._element);
+		}
+		_clearInterval() {
+			if (this._interval) {
+				clearInterval(this._interval);
+				this._interval = null;
+			}
+		}
+		_directionToOrder(direction) {
+			if (isRTL()) return direction === DIRECTION_LEFT ? ORDER_PREV : ORDER_NEXT;
+			return direction === DIRECTION_LEFT ? ORDER_NEXT : ORDER_PREV;
+		}
+		_orderToDirection(order) {
+			if (isRTL()) return order === ORDER_PREV ? DIRECTION_LEFT : DIRECTION_RIGHT;
+			return order === ORDER_PREV ? DIRECTION_RIGHT : DIRECTION_LEFT;
+		}
+		static jQueryInterface(config) {
+			return this.each(function() {
+				const data = Carousel.getOrCreateInstance(this, config);
+				if (typeof config === "number") {
+					data.to(config);
+					return;
+				}
+				if (typeof config === "string") {
+					if (data[config] === void 0 || config.startsWith("_") || config === "constructor") throw new TypeError(`No method named "${config}"`);
+					data[config]();
+				}
+			});
+		}
+	};
+	EventHandler.on(document, EVENT_CLICK_DATA_API$5, SELECTOR_DATA_SLIDE, function(event) {
+		const target = SelectorEngine.getElementFromSelector(this);
+		if (!target || !target.classList.contains(CLASS_NAME_CAROUSEL)) return;
+		event.preventDefault();
+		const carousel = Carousel.getOrCreateInstance(target);
+		const slideIndex = this.getAttribute("data-bs-slide-to") || this.getAttribute("data-tblr-slide-to");
+		if (slideIndex) {
+			carousel.to(Number(slideIndex));
+			carousel._maybeEnableCycle();
+			return;
+		}
+		if (Manipulator.getDataAttribute(this, "slide") === "next") {
+			carousel.next();
+			carousel._maybeEnableCycle();
+			return;
+		}
+		carousel.prev();
+		carousel._maybeEnableCycle();
+	});
+	registerPlugin(Carousel, {
+		selector: SELECTOR_DATA_RIDE,
+		when: "load"
+	});
+	defineJQueryPlugin(Carousel);
+	// js/src/bootstrap/collapse.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap collapse.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var NAME$21 = "collapse";
+	var EVENT_KEY$12 = `.bs.collapse`;
+	var DATA_API_KEY$3 = ".data-api";
+	var EVENT_SHOW$6 = `show${EVENT_KEY$12}`;
+	var EVENT_SHOWN$6 = `shown${EVENT_KEY$12}`;
+	var EVENT_HIDE$6 = `hide${EVENT_KEY$12}`;
+	var EVENT_HIDDEN$6 = `hidden${EVENT_KEY$12}`;
+	var EVENT_CLICK_DATA_API$4 = `click${EVENT_KEY$12}${DATA_API_KEY$3}`;
+	var CLASS_NAME_SHOW$8 = "show";
+	var CLASS_NAME_COLLAPSE = "collapse";
+	var CLASS_NAME_COLLAPSING = "collapsing";
+	var CLASS_NAME_COLLAPSED = "collapsed";
+	var CLASS_NAME_DEEPER_CHILDREN = `:scope .${CLASS_NAME_COLLAPSE} .${CLASS_NAME_COLLAPSE}`;
+	var CLASS_NAME_HORIZONTAL = "collapse-horizontal";
+	var WIDTH = "width";
+	var HEIGHT = "height";
+	var SELECTOR_ACTIVES = ".collapse.show, .collapse.collapsing";
+	var SELECTOR_DATA_TOGGLE$13 = "[data-bs-toggle=\"collapse\"], [data-tblr-toggle=\"collapse\"]";
+	var Default$20 = {
+		parent: null,
+		toggle: true
+	};
+	var DefaultType$20 = {
+		parent: "(null|element)",
+		toggle: "boolean"
+	};
+	var Collapse = class Collapse extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._isTransitioning = false;
+			this._triggerArray = [];
+			const toggleList = SelectorEngine.find(SELECTOR_DATA_TOGGLE$13);
+			for (const elem of toggleList) {
+				const selector = SelectorEngine.getSelectorFromElement(elem);
+				const filterElement = SelectorEngine.find(selector).filter((foundElement) => foundElement === this._element);
+				if (selector !== null && filterElement.length) this._triggerArray.push(elem);
+			}
+			this._initializeChildren();
+			if (!this._config.parent) this._addAriaAndCollapsedClass(this._triggerArray, this._isShown());
+			if (this._config.toggle) this.toggle();
+		}
+		static get Default() {
+			return Default$20;
+		}
+		static get DefaultType() {
+			return DefaultType$20;
+		}
+		static get NAME() {
+			return NAME$21;
+		}
+		toggle() {
+			return this._isShown() ? this.hide() : this.show();
+		}
+		show() {
+			if (this._isTransitioning || this._isShown()) return resolved();
+			let activeChildren = [];
+			if (this._config.parent) activeChildren = this._getFirstLevelChildren(SELECTOR_ACTIVES).filter((element) => element !== this._element).map((element) => Collapse.getOrCreateInstance(element, { toggle: false }));
+			if (activeChildren.length && activeChildren[0]._isTransitioning) return resolved();
+			if (EventHandler.trigger(this._element, EVENT_SHOW$6)?.defaultPrevented) return resolved();
+			for (const activeInstance of activeChildren) activeInstance.hide();
+			const dimension = this._getDimension();
+			this._element.classList.remove(CLASS_NAME_COLLAPSE);
+			this._element.classList.add(CLASS_NAME_COLLAPSING);
+			this._element.style[dimension] = "0";
+			this._addAriaAndCollapsedClass(this._triggerArray, true);
+			this._isTransitioning = true;
+			const complete = () => {
+				this._isTransitioning = false;
+				this._element.classList.remove(CLASS_NAME_COLLAPSING);
+				this._element.classList.add(CLASS_NAME_COLLAPSE, CLASS_NAME_SHOW$8);
+				this._element.style[dimension] = "";
+				EventHandler.trigger(this._element, EVENT_SHOWN$6);
+			};
+			const scrollSize = `scroll${dimension[0].toUpperCase() + dimension.slice(1)}`;
+			const transition = this._queueCallback(complete, this._element, true);
+			this._element.style[dimension] = `${this._element[scrollSize]}px`;
+			return transition;
+		}
+		hide() {
+			if (this._isTransitioning || !this._isShown()) return resolved();
+			if (EventHandler.trigger(this._element, EVENT_HIDE$6)?.defaultPrevented) return resolved();
+			const dimension = this._getDimension();
+			this._element.style[dimension] = `${this._element.getBoundingClientRect()[dimension]}px`;
+			reflow(this._element);
+			this._element.classList.add(CLASS_NAME_COLLAPSING);
+			this._element.classList.remove(CLASS_NAME_COLLAPSE, CLASS_NAME_SHOW$8);
+			for (const trigger of this._triggerArray) {
+				const element = SelectorEngine.getElementFromSelector(trigger);
+				if (element && !this._isShown(element)) this._addAriaAndCollapsedClass([trigger], false);
+			}
+			this._isTransitioning = true;
+			const complete = () => {
+				this._isTransitioning = false;
+				this._element.classList.remove(CLASS_NAME_COLLAPSING);
+				this._element.classList.add(CLASS_NAME_COLLAPSE);
+				EventHandler.trigger(this._element, EVENT_HIDDEN$6);
+			};
+			this._element.style[dimension] = "";
+			return this._queueCallback(complete, this._element, true);
+		}
+		_isShown(element = this._element) {
+			return element.classList.contains(CLASS_NAME_SHOW$8);
+		}
+		_configAfterMerge(config) {
+			config.toggle = Boolean(config.toggle);
+			config.parent = getElement(config.parent);
+			return config;
+		}
+		_getDimension() {
+			return this._element.classList.contains(CLASS_NAME_HORIZONTAL) ? WIDTH : HEIGHT;
+		}
+		_initializeChildren() {
+			if (!this._config.parent) return;
+			const children = this._getFirstLevelChildren(SELECTOR_DATA_TOGGLE$13);
+			for (const element of children) {
+				const selected = SelectorEngine.getElementFromSelector(element);
+				if (selected) this._addAriaAndCollapsedClass([element], this._isShown(selected));
+			}
+		}
+		_getFirstLevelChildren(selector) {
+			const children = SelectorEngine.find(CLASS_NAME_DEEPER_CHILDREN, this._config.parent);
+			return SelectorEngine.find(selector, this._config.parent).filter((element) => !children.includes(element));
+		}
+		_addAriaAndCollapsedClass(triggerArray, isOpen) {
+			if (!triggerArray.length) return;
+			for (const element of triggerArray) {
+				element.classList.toggle(CLASS_NAME_COLLAPSED, !isOpen);
+				element.setAttribute("aria-expanded", String(isOpen));
+			}
+		}
+		static jQueryInterface(config) {
+			const _config = {};
+			if (typeof config === "string" && /show|hide/.test(config)) _config.toggle = false;
+			return this.each(function() {
+				const data = Collapse.getOrCreateInstance(this, _config);
+				if (typeof config === "string") {
+					if (typeof data[config] === "undefined") throw new TypeError(`No method named "${config}"`);
+					data[config]();
+				}
+			});
+		}
+	};
+	EventHandler.on(document, EVENT_CLICK_DATA_API$4, SELECTOR_DATA_TOGGLE$13, function(event) {
+		const { delegateTarget } = event;
+		if (event.target.tagName === "A" || delegateTarget && delegateTarget.tagName === "A") event.preventDefault();
+		for (const element of SelectorEngine.getMultipleElementsFromSelector(this)) Collapse.getOrCreateInstance(element, { toggle: false }).toggle();
+	});
+	defineJQueryPlugin(Collapse);
+	// js/src/bootstrap/dropdown.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap dropdown.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var NAME$20 = "dropdown";
+	var EVENT_KEY$11 = `.bs.dropdown`;
+	var DATA_API_KEY$2 = ".data-api";
+	var ESCAPE_KEY$3 = "Escape";
+	var TAB_KEY$1 = "Tab";
+	var ARROW_UP_KEY$1 = "ArrowUp";
+	var ARROW_DOWN_KEY$1 = "ArrowDown";
+	var RIGHT_MOUSE_BUTTON = 2;
+	var EVENT_HIDE$5 = `hide${EVENT_KEY$11}`;
+	var EVENT_HIDDEN$5 = `hidden${EVENT_KEY$11}`;
+	var EVENT_SHOW$5 = `show${EVENT_KEY$11}`;
+	var EVENT_SHOWN$5 = `shown${EVENT_KEY$11}`;
+	var EVENT_CLICK_DATA_API$3 = `click${EVENT_KEY$11}${DATA_API_KEY$2}`;
+	var EVENT_KEYDOWN_DATA_API = `keydown${EVENT_KEY$11}${DATA_API_KEY$2}`;
+	var EVENT_KEYUP_DATA_API = `keyup${EVENT_KEY$11}${DATA_API_KEY$2}`;
+	var CLASS_NAME_SHOW$7 = "show";
+	var CLASS_NAME_DROPUP$1 = "dropup";
+	var CLASS_NAME_DROPEND = "dropend";
+	var CLASS_NAME_DROPSTART = "dropstart";
+	var CLASS_NAME_DROPUP_CENTER = "dropup-center";
+	var CLASS_NAME_DROPDOWN_CENTER = "dropdown-center";
+	var SELECTOR_DATA_TOGGLE$12 = "[data-bs-toggle=\"dropdown\"]:not(.disabled):not(:disabled), [data-tblr-toggle=\"dropdown\"]:not(.disabled):not(:disabled)";
+	var SELECTOR_DATA_TOGGLE_SHOWN = SELECTOR_DATA_TOGGLE$12.split(", ").map((selector) => `${selector}.${CLASS_NAME_SHOW$7}`).join(", ");
+	var SELECTOR_MENU$1 = ".dropdown-menu";
+	var SELECTOR_NAVBAR = ".navbar";
+	var SELECTOR_NAVBAR_VERTICAL = ".navbar-vertical";
+	var SELECTOR_NAVBAR_NAV = ".navbar-nav";
+	var SELECTOR_VISIBLE_ITEMS = ".dropdown-menu .dropdown-item:not(.disabled):not(:disabled)";
+	var PLACEMENT_TOP = isRTL() ? "top-end" : "top-start";
+	var PLACEMENT_TOPEND = isRTL() ? "top-start" : "top-end";
+	var PLACEMENT_BOTTOM = isRTL() ? "bottom-end" : "bottom-start";
+	var PLACEMENT_BOTTOMEND = isRTL() ? "bottom-start" : "bottom-end";
+	var PLACEMENT_RIGHT = isRTL() ? "left-start" : "right-start";
+	var PLACEMENT_LEFT = isRTL() ? "right-start" : "left-start";
+	var PLACEMENT_TOPCENTER = "top";
+	var PLACEMENT_BOTTOMCENTER = "bottom";
+	var Default$19 = {
+		autoClose: true,
+		boundary: "clippingParents",
+		display: "dynamic",
+		offset: [0, 2],
+		popperConfig: null,
+		reference: "toggle"
+	};
+	var DefaultType$19 = {
+		autoClose: "(boolean|string)",
+		boundary: "(string|element)",
+		display: "string",
+		offset: "(array|string|function)",
+		popperConfig: "(null|object|function)",
+		reference: "(string|element|object)"
+	};
+	var Dropdown = class Dropdown extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._popper = null;
+			this._parent = this._element.parentNode;
+			this._menu = SelectorEngine.next(this._element, SELECTOR_MENU$1)[0] || SelectorEngine.prev(this._element, SELECTOR_MENU$1)[0] || SelectorEngine.findOne(SELECTOR_MENU$1, this._parent);
+			this._inNavbar = this._detectNavbar();
+		}
+		static get Default() {
+			return Default$19;
+		}
+		static get DefaultType() {
+			return DefaultType$19;
+		}
+		static get NAME() {
+			return NAME$20;
+		}
+		toggle() {
+			return this._isShown() ? this.hide() : this.show();
+		}
+		show() {
+			if (isDisabled(this._element) || this._isShown()) return resolved();
+			const relatedTarget = { relatedTarget: this._element };
+			if (EventHandler.trigger(this._element, EVENT_SHOW$5, relatedTarget)?.defaultPrevented) return resolved();
+			this._createPopper();
+			if ("ontouchstart" in document.documentElement && !this._parent.closest(SELECTOR_NAVBAR_NAV)) for (const element of Array.from(document.body.children)) EventHandler.on(element, "mouseover", noop);
+			this._element.focus();
+			this._element.setAttribute("aria-expanded", "true");
+			this._menu.classList.add(CLASS_NAME_SHOW$7);
+			this._element.classList.add(CLASS_NAME_SHOW$7);
+			EventHandler.trigger(this._element, EVENT_SHOWN$5, relatedTarget);
+			return resolved();
+		}
+		hide() {
+			if (isDisabled(this._element) || !this._isShown()) return resolved();
+			const relatedTarget = { relatedTarget: this._element };
+			this._completeHide(relatedTarget);
+			return resolved();
+		}
+		dispose() {
+			if (this._isShown() && "ontouchstart" in document.documentElement) for (const element of Array.from(document.body.children)) EventHandler.off(element, "mouseover", noop);
+			if (this._popper) this._popper.destroy();
+			super.dispose();
+		}
+		update() {
+			this._inNavbar = this._detectNavbar();
+			if (this._popper) this._popper.update();
+		}
+		_isStatic() {
+			if (this._config.display === "static") return true;
+			if (!this._inNavbar) return false;
+			return this._element.closest(SELECTOR_NAVBAR_VERTICAL) !== null || getComputedStyle(this._menu).position === "static";
+		}
+		_completeHide(relatedTarget) {
+			if (EventHandler.trigger(this._element, EVENT_HIDE$5, relatedTarget)?.defaultPrevented) return;
+			if ("ontouchstart" in document.documentElement) for (const element of Array.from(document.body.children)) EventHandler.off(element, "mouseover", noop);
+			if (this._popper) this._popper.destroy();
+			this._menu.classList.remove(CLASS_NAME_SHOW$7);
+			this._element.classList.remove(CLASS_NAME_SHOW$7);
+			this._element.setAttribute("aria-expanded", "false");
+			Manipulator.removeDataAttribute(this._menu, "popper");
+			EventHandler.trigger(this._element, EVENT_HIDDEN$5, relatedTarget);
+		}
+		_getConfig(config) {
+			const merged = super._getConfig(config);
+			if (typeof merged.reference === "object" && !isElement$1(merged.reference) && typeof merged.reference.getBoundingClientRect !== "function") throw new TypeError(`${NAME$20.toUpperCase()}: Option "reference" provided type "object" without a required "getBoundingClientRect" method.`);
+			return merged;
+		}
+		_createPopper() {
+			if (typeof lib_exports === "undefined") throw new TypeError("Bootstrap's dropdowns require Popper (https://popper.js.org/docs/v2/)");
+			let referenceElement = this._element;
+			if (this._config.reference === "parent") referenceElement = this._parent;
+			else if (isElement$1(this._config.reference)) referenceElement = getElement(this._config.reference);
+			else if (typeof this._config.reference === "object") referenceElement = this._config.reference;
+			const popperConfig = this._getPopperConfig();
+			this._popper = createPopper(referenceElement, this._menu, popperConfig);
+		}
+		_isShown() {
+			return Boolean(this._menu?.classList.contains(CLASS_NAME_SHOW$7));
+		}
+		_getPlacement() {
+			const parentDropdown = this._parent;
+			if (parentDropdown.classList.contains(CLASS_NAME_DROPEND)) return PLACEMENT_RIGHT;
+			if (parentDropdown.classList.contains(CLASS_NAME_DROPSTART)) return PLACEMENT_LEFT;
+			if (parentDropdown.classList.contains(CLASS_NAME_DROPUP_CENTER)) return PLACEMENT_TOPCENTER;
+			if (parentDropdown.classList.contains(CLASS_NAME_DROPDOWN_CENTER)) return PLACEMENT_BOTTOMCENTER;
+			const isEnd = getComputedStyle(this._menu).getPropertyValue("--bs-position").trim() === "end";
+			if (parentDropdown.classList.contains(CLASS_NAME_DROPUP$1)) return isEnd ? PLACEMENT_TOPEND : PLACEMENT_TOP;
+			return isEnd ? PLACEMENT_BOTTOMEND : PLACEMENT_BOTTOM;
+		}
+		_detectNavbar() {
+			return this._element.closest(SELECTOR_NAVBAR) !== null;
+		}
+		_getOffset() {
+			const { offset } = this._config;
+			if (typeof offset === "string") return offset.split(",").map((value) => Number.parseInt(value, 10));
+			if (typeof offset === "function") return (popperData) => offset(popperData, this._element);
+			return offset;
+		}
+		_getPopperConfig() {
+			const defaultBsPopperConfig = {
+				placement: this._getPlacement(),
+				modifiers: [{
+					name: "preventOverflow",
+					options: { boundary: this._config.boundary }
+				}, {
+					name: "offset",
+					options: { offset: this._getOffset() }
+				}]
+			};
+			if (this._isStatic()) {
+				Manipulator.setDataAttribute(this._menu, "popper", "static");
+				defaultBsPopperConfig.modifiers = [{
+					name: "applyStyles",
+					enabled: false
+				}];
+			}
+			const popperConfig = execute(this._config.popperConfig, [void 0, defaultBsPopperConfig]);
+			return {
+				...defaultBsPopperConfig,
+				...typeof popperConfig === "object" && popperConfig !== null ? popperConfig : {}
+			};
+		}
+		_selectMenuItem({ key, target }) {
+			const items = SelectorEngine.find(SELECTOR_VISIBLE_ITEMS, this._menu).filter((element) => isVisible(element));
+			if (!items.length) return;
+			const activeElement = target;
+			getNextActiveElement(items, activeElement, key === ARROW_DOWN_KEY$1, !items.includes(activeElement)).focus();
+		}
+		static clearMenus(event) {
+			if (event.button === RIGHT_MOUSE_BUTTON || event.type === "keyup" && event.key !== TAB_KEY$1) return;
+			const openToggles = SelectorEngine.find(SELECTOR_DATA_TOGGLE_SHOWN);
+			for (const toggle of openToggles) {
+				const context = Dropdown.getInstance(toggle);
+				if (!context || context._config.autoClose === false) continue;
+				const composedPath = event.composedPath();
+				const isMenuTarget = composedPath.includes(context._menu);
+				if (composedPath.includes(context._element) || context._config.autoClose === "inside" && !isMenuTarget || context._config.autoClose === "outside" && isMenuTarget) continue;
+				if (context._menu.contains(event.target) && (event.type === "keyup" && event.key === TAB_KEY$1 || /input|select|option|textarea|form/i.test(event.target.tagName))) continue;
+				const relatedTarget = { relatedTarget: context._element };
+				if (event.type === "click") relatedTarget.clickEvent = event;
+				context._completeHide(relatedTarget);
+			}
+		}
+		static dataApiKeydownHandler(event) {
+			const isInput = /input|textarea/i.test(event.target.tagName);
+			const isEscapeEvent = event.key === ESCAPE_KEY$3;
+			const isUpOrDownEvent = [ARROW_UP_KEY$1, ARROW_DOWN_KEY$1].includes(event.key);
+			if (!isUpOrDownEvent && !isEscapeEvent) return;
+			if (isInput && !isEscapeEvent) return;
+			const getToggleButton = this.matches(SELECTOR_DATA_TOGGLE$12) ? this : SelectorEngine.prev(this, SELECTOR_DATA_TOGGLE$12)[0] || SelectorEngine.next(this, SELECTOR_DATA_TOGGLE$12)[0] || SelectorEngine.findOne(SELECTOR_DATA_TOGGLE$12, event.delegateTarget.parentNode);
+			if (!getToggleButton) return;
+			event.preventDefault();
+			const instance = Dropdown.getOrCreateInstance(getToggleButton);
+			if (isUpOrDownEvent) {
+				event.stopPropagation();
+				instance.show();
+				instance._selectMenuItem(event);
+				return;
+			}
+			if (instance._isShown()) {
+				event.stopPropagation();
+				instance.hide();
+				getToggleButton.focus();
+			}
+		}
+		static jQueryInterface(config) {
+			return this.each(function() {
+				const data = Dropdown.getOrCreateInstance(this, config);
+				if (typeof config !== "string") return;
+				if (typeof data[config] === "undefined") throw new TypeError(`No method named "${config}"`);
+				data[config]();
+			});
+		}
+	};
+	EventHandler.on(document, EVENT_KEYDOWN_DATA_API, SELECTOR_DATA_TOGGLE$12, Dropdown.dataApiKeydownHandler);
+	EventHandler.on(document, EVENT_KEYDOWN_DATA_API, SELECTOR_MENU$1, Dropdown.dataApiKeydownHandler);
+	EventHandler.on(document, EVENT_CLICK_DATA_API$3, Dropdown.clearMenus);
+	EventHandler.on(document, EVENT_KEYUP_DATA_API, Dropdown.clearMenus);
+	EventHandler.on(document, EVENT_CLICK_DATA_API$3, SELECTOR_DATA_TOGGLE$12, function(event) {
+		event.preventDefault();
+		Dropdown.getOrCreateInstance(this).toggle();
+	});
+	defineJQueryPlugin(Dropdown);
+	// js/src/bootstrap/util/backdrop.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap util/backdrop.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var NAME$19 = "backdrop";
+	var CLASS_NAME_FADE$4 = "fade";
+	var CLASS_NAME_SHOW$6 = "show";
+	var EVENT_MOUSEDOWN = `mousedown.bs.${NAME$19}`;
+	var Default$18 = {
+		className: "modal-backdrop",
+		clickCallback: null,
+		isAnimated: false,
+		isVisible: true,
+		rootElement: "body"
+	};
+	var DefaultType$18 = {
+		className: "string",
+		clickCallback: "(function|null)",
+		isAnimated: "boolean",
+		isVisible: "boolean",
+		rootElement: "(element|string)"
+	};
+	var Backdrop = class extends Config {
+		constructor(config) {
+			super();
+			this._config = this._getConfig(config);
+			this._isAppended = false;
+			this._element = null;
+		}
+		static get Default() {
+			return Default$18;
+		}
+		static get DefaultType() {
+			return DefaultType$18;
+		}
+		static get NAME() {
+			return NAME$19;
+		}
+		show(callback) {
+			if (!this._config.isVisible) {
+				execute(callback);
+				return;
+			}
+			this._append();
+			const element = this._getElement();
+			if (this._config.isAnimated) reflow(element);
+			element.classList.add(CLASS_NAME_SHOW$6);
+			this._emulateAnimation(() => {
+				execute(callback);
+			});
+		}
+		hide(callback) {
+			if (!this._config.isVisible) {
+				execute(callback);
+				return;
+			}
+			this._getElement().classList.remove(CLASS_NAME_SHOW$6);
+			this._emulateAnimation(() => {
+				this.dispose();
+				execute(callback);
+			});
+		}
+		dispose() {
+			if (!this._isAppended) return;
+			EventHandler.off(this._element, EVENT_MOUSEDOWN);
+			this._element.remove();
+			this._isAppended = false;
+		}
+		_getElement() {
+			if (!this._element) {
+				const backdrop = document.createElement("div");
+				backdrop.className = this._config.className;
+				if (this._config.isAnimated) backdrop.classList.add(CLASS_NAME_FADE$4);
+				this._element = backdrop;
+			}
+			return this._element;
+		}
+		_configAfterMerge(config) {
+			config.rootElement = getElement(config.rootElement);
+			return config;
+		}
+		_append() {
+			if (this._isAppended) return;
+			const element = this._getElement();
+			this._config.rootElement.append(element);
+			EventHandler.on(element, EVENT_MOUSEDOWN, () => {
+				execute(this._config.clickCallback);
+			});
+			this._isAppended = true;
+		}
+		_emulateAnimation(callback) {
+			executeAfterTransition(callback, this._getElement(), this._config.isAnimated);
+		}
+	};
+	// js/src/bootstrap/util/focustrap.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap util/focustrap.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var NAME$18 = "focustrap";
+	var EVENT_KEY$10 = `.bs.focustrap`;
+	var EVENT_FOCUSIN$2 = `focusin${EVENT_KEY$10}`;
+	var EVENT_KEYDOWN_TAB = `keydown.tab${EVENT_KEY$10}`;
+	var TAB_KEY = "Tab";
+	var TAB_NAV_FORWARD = "forward";
+	var TAB_NAV_BACKWARD = "backward";
+	var Default$17 = {
+		autofocus: true,
+		trapElement: null
+	};
+	var DefaultType$17 = {
+		autofocus: "boolean",
+		trapElement: "element"
+	};
+	var FocusTrap = class extends Config {
+		constructor(config) {
+			super();
+			this._config = this._getConfig(config);
+			this._isActive = false;
+			this._lastTabNavDirection = null;
+		}
+		static get Default() {
+			return Default$17;
+		}
+		static get DefaultType() {
+			return DefaultType$17;
+		}
+		static get NAME() {
+			return NAME$18;
+		}
+		activate() {
+			if (this._isActive) return;
+			if (this._config.autofocus) this._config.trapElement.focus();
+			EventHandler.off(document, EVENT_KEY$10);
+			EventHandler.on(document, EVENT_FOCUSIN$2, (event) => this._handleFocusin(event));
+			EventHandler.on(document, EVENT_KEYDOWN_TAB, (event) => this._handleKeydown(event));
+			this._isActive = true;
+		}
+		deactivate() {
+			if (!this._isActive) return;
+			this._isActive = false;
+			EventHandler.off(document, EVENT_KEY$10);
+		}
+		_handleFocusin(event) {
+			const { trapElement } = this._config;
+			if (!trapElement || event.target === document || event.target === trapElement || trapElement.contains(event.target)) return;
+			const elements = SelectorEngine.focusableChildren(trapElement);
+			if (elements.length === 0) trapElement.focus();
+			else if (this._lastTabNavDirection === TAB_NAV_BACKWARD) elements[elements.length - 1].focus();
+			else elements[0].focus();
+		}
+		_handleKeydown(event) {
+			if (event.key !== TAB_KEY) return;
+			this._lastTabNavDirection = event.shiftKey ? TAB_NAV_BACKWARD : TAB_NAV_FORWARD;
+		}
+	};
+	// js/src/bootstrap/util/scrollbar.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap util/scrollbar.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var SELECTOR_FIXED_CONTENT = ".fixed-top, .fixed-bottom, .is-fixed, .sticky-top";
+	var SELECTOR_STICKY_CONTENT = ".sticky-top";
+	var PROPERTY_PADDING = "padding-right";
+	var PROPERTY_MARGIN = "margin-right";
+	var ScrollBarHelper = class {
+		constructor() {
+			this._element = document.body;
+		}
+		getWidth() {
+			const documentWidth = document.documentElement.clientWidth;
+			return Math.abs(window.innerWidth - documentWidth);
+		}
+		hide() {
+			const width = this.getWidth();
+			this._disableOverFlow();
+			this._setElementAttributes(this._element, PROPERTY_PADDING, (calculatedValue) => calculatedValue + width);
+			this._setElementAttributes(SELECTOR_FIXED_CONTENT, PROPERTY_PADDING, (calculatedValue) => calculatedValue + width);
+			this._setElementAttributes(SELECTOR_STICKY_CONTENT, PROPERTY_MARGIN, (calculatedValue) => calculatedValue - width);
+		}
+		reset() {
+			this._resetElementAttributes(this._element, "overflow");
+			this._resetElementAttributes(this._element, PROPERTY_PADDING);
+			this._resetElementAttributes(SELECTOR_FIXED_CONTENT, PROPERTY_PADDING);
+			this._resetElementAttributes(SELECTOR_STICKY_CONTENT, PROPERTY_MARGIN);
+		}
+		isOverflowing() {
+			return this.getWidth() > 0;
+		}
+		_disableOverFlow() {
+			this._saveInitialAttribute(this._element, "overflow");
+			this._element.style.overflow = "hidden";
+		}
+		_setElementAttributes(selector, styleProperty, callback) {
+			const scrollbarWidth = this.getWidth();
+			const manipulationCallBack = (element) => {
+				if (element !== this._element && window.innerWidth > element.clientWidth + scrollbarWidth) return;
+				this._saveInitialAttribute(element, styleProperty);
+				const calculatedValue = window.getComputedStyle(element).getPropertyValue(styleProperty);
+				element.style.setProperty(styleProperty, `${callback(Number.parseFloat(calculatedValue))}px`);
+			};
+			this._applyManipulationCallback(selector, manipulationCallBack);
+		}
+		_saveInitialAttribute(element, styleProperty) {
+			const actualValue = element.style.getPropertyValue(styleProperty);
+			if (actualValue) Manipulator.setDataAttribute(element, styleProperty, actualValue);
+		}
+		_resetElementAttributes(selector, styleProperty) {
+			const manipulationCallBack = (element) => {
+				const value = Manipulator.getDataAttribute(element, styleProperty);
+				if (value === null) {
+					element.style.removeProperty(styleProperty);
+					return;
+				}
+				Manipulator.removeDataAttribute(element, styleProperty);
+				element.style.setProperty(styleProperty, String(value));
+			};
+			this._applyManipulationCallback(selector, manipulationCallBack);
+		}
+		_applyManipulationCallback(selector, callBack) {
+			if (isElement$1(selector)) {
+				callBack(selector);
+				return;
+			}
+			for (const sel of SelectorEngine.find(selector, this._element)) callBack(sel);
+		}
+	};
+	// js/src/bootstrap/modal.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap modal.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$17 = "modal";
+	var EVENT_KEY$9 = `.bs.modal`;
+	var DATA_API_KEY$1 = ".data-api";
+	var ESCAPE_KEY$2 = "Escape";
+	var EVENT_HIDE$4 = `hide${EVENT_KEY$9}`;
+	var EVENT_HIDE_PREVENTED$1 = `hidePrevented${EVENT_KEY$9}`;
+	var EVENT_HIDDEN$4 = `hidden${EVENT_KEY$9}`;
+	var EVENT_SHOW$4 = `show${EVENT_KEY$9}`;
+	var EVENT_SHOWN$4 = `shown${EVENT_KEY$9}`;
+	var EVENT_RESIZE$2 = `resize${EVENT_KEY$9}`;
+	var EVENT_CLICK_DISMISS = `click.dismiss${EVENT_KEY$9}`;
+	var EVENT_MOUSEDOWN_DISMISS = `mousedown.dismiss${EVENT_KEY$9}`;
+	var EVENT_KEYDOWN_DISMISS$1 = `keydown.dismiss${EVENT_KEY$9}`;
+	var EVENT_CLICK_DATA_API$2 = `click${EVENT_KEY$9}${DATA_API_KEY$1}`;
+	var CLASS_NAME_OPEN = "modal-open";
+	var CLASS_NAME_FADE$3 = "fade";
+	var CLASS_NAME_SHOW$5 = "show";
+	var CLASS_NAME_STATIC = "modal-static";
+	var CLASS_NAME_STACKED = "modal-stacked";
+	var STACK_ZINDEX_STEP = 10;
+	var OPEN_SELECTOR$1 = ".modal.show";
+	var SELECTOR_DIALOG = ".modal-dialog";
+	var SELECTOR_MODAL_BODY = ".modal-body";
+	var SELECTOR_DATA_TOGGLE$11 = "[data-bs-toggle=\"modal\"], [data-tblr-toggle=\"modal\"]";
+	var Default$16 = {
+		backdrop: true,
+		focus: true,
+		keyboard: true,
+		stacked: false
+	};
+	var DefaultType$16 = {
+		backdrop: "(boolean|string)",
+		focus: "boolean",
+		keyboard: "boolean",
+		stacked: "boolean"
+	};
+	/**
+	* Class definition
+	*/
+	var Modal = class Modal extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._dialog = SelectorEngine.findOne(SELECTOR_DIALOG, this._element);
+			this._backdrop = this._initializeBackDrop();
+			this._focustrap = this._initializeFocusTrap();
+			this._isShown = false;
+			this._isTransitioning = false;
+			this._holdsPage = false;
+			this._parent = null;
+			this._returnFocusTarget = null;
+			this._scrollBar = new ScrollBarHelper();
+			this._addEventListeners();
+		}
+		static get Default() {
+			return Default$16;
+		}
+		static get DefaultType() {
+			return DefaultType$16;
+		}
+		static get NAME() {
+			return NAME$17;
+		}
+		toggle(relatedTarget) {
+			return this._isShown ? this.hide() : this.show(relatedTarget);
+		}
+		show(relatedTarget) {
+			if (this._isShown || this._isTransitioning) return resolved();
+			if (EventHandler.trigger(this._element, EVENT_SHOW$4, { relatedTarget })?.defaultPrevented) return resolved();
+			this._returnFocusTarget = getFocusReturnTarget(relatedTarget, this._element);
+			this._isShown = true;
+			this._isTransitioning = true;
+			this._holdsPage = true;
+			this._parent = this._config.stacked ? this._getParent() : null;
+			if (this._parent) this._stackOnParent(this._parent);
+			else this._scrollBar.hide();
+			document.body.classList.add(CLASS_NAME_OPEN);
+			this._adjustDialog();
+			return new Promise((resolve) => {
+				this._backdrop.show(() => resolve(this._element ? this._showElement(relatedTarget) : void 0));
+			});
+		}
+		hide() {
+			if (!this._isShown || this._isTransitioning) return resolved();
+			if (EventHandler.trigger(this._element, EVENT_HIDE$4)?.defaultPrevented) return resolved();
+			for (const child of this._getChildren()) child.hide();
+			this._isShown = false;
+			this._isTransitioning = true;
+			this._focustrap.deactivate();
+			this._element.classList.remove(CLASS_NAME_SHOW$5);
+			const returnFocusTarget = this._returnFocusTarget;
+			this._returnFocusTarget = null;
+			return this._queueCallback(() => this._hideModal(returnFocusTarget), this._element, this._isAnimated());
+		}
+		dispose() {
+			EventHandler.off(window, EVENT_KEY$9);
+			EventHandler.off(this._dialog, EVENT_KEY$9);
+			this._backdrop.dispose();
+			this._focustrap.deactivate();
+			const children = this._getChildren();
+			for (const child of children) child._parent = this._parent;
+			if (children.length === 0) this._releasePage();
+			super.dispose();
+		}
+		handleUpdate() {
+			this._adjustDialog();
+		}
+		_initializeBackDrop() {
+			return new Backdrop({
+				isVisible: Boolean(this._config.backdrop),
+				isAnimated: this._isAnimated()
+			});
+		}
+		_initializeFocusTrap() {
+			return new FocusTrap({ trapElement: this._element });
+		}
+		_showElement(relatedTarget) {
+			if (!document.body.contains(this._element)) document.body.append(this._element);
+			this._element.style.display = "block";
+			this._element.removeAttribute("aria-hidden");
+			this._element.setAttribute("aria-modal", "true");
+			this._element.setAttribute("role", "dialog");
+			this._element.scrollTop = 0;
+			const modalBody = this._dialog ? SelectorEngine.findOne(SELECTOR_MODAL_BODY, this._dialog) : null;
+			if (modalBody) modalBody.scrollTop = 0;
+			reflow(this._element);
+			this._element.classList.add(CLASS_NAME_SHOW$5);
+			const transitionComplete = () => {
+				if (this._config.focus) this._focustrap.activate();
+				this._isTransitioning = false;
+				EventHandler.trigger(this._element, EVENT_SHOWN$4, { relatedTarget });
+			};
+			return this._queueCallback(transitionComplete, this._dialog, this._isAnimated());
+		}
+		_addEventListeners() {
+			EventHandler.on(this._element, EVENT_KEYDOWN_DISMISS$1, (event) => {
+				if (event.key !== ESCAPE_KEY$2) return;
+				if (this._config.keyboard) {
+					this.hide();
+					return;
+				}
+				this._triggerBackdropTransition();
+			});
+			EventHandler.on(window, EVENT_RESIZE$2, () => {
+				if (this._isShown && !this._isTransitioning) this._adjustDialog();
+			});
+			EventHandler.on(this._element, EVENT_MOUSEDOWN_DISMISS, (event) => {
+				EventHandler.one(this._element, EVENT_CLICK_DISMISS, (event2) => {
+					if (this._element !== event.target || this._element !== event2.target) return;
+					if (this._config.backdrop === "static") {
+						this._triggerBackdropTransition();
+						return;
+					}
+					if (this._config.backdrop) this.hide();
+				});
+			});
+		}
+		_hideModal(returnFocusTarget) {
+			const element = this._element;
+			this._element.style.display = "none";
+			this._element.setAttribute("aria-hidden", "true");
+			this._element.removeAttribute("aria-modal");
+			this._element.removeAttribute("role");
+			this._isTransitioning = false;
+			return new Promise((resolve) => {
+				this._backdrop.hide(() => {
+					const parent = this._parent;
+					if (this._element) {
+						this._resetAdjustments();
+						this._releasePage();
+					}
+					EventHandler.trigger(element, EVENT_HIDDEN$4);
+					if (!Modal.getInstance(element)?._isShown) restoreFocus(returnFocusTarget, parent?._element ?? element);
+					resolve();
+				});
+			});
+		}
+		_releasePage() {
+			if (!this._holdsPage) return;
+			const parent = this._parent;
+			this._holdsPage = false;
+			this._parent = null;
+			if (parent?._element) this._unstackFromParent(parent);
+			else {
+				document.body.classList.remove(CLASS_NAME_OPEN);
+				this._scrollBar.reset();
+			}
+		}
+		_getParent() {
+			return SelectorEngine.find(OPEN_SELECTOR$1).map((element) => Modal.getInstance(element)).filter((modal) => Boolean(modal?._isShown) && modal !== this).pop() ?? null;
+		}
+		_getChildren() {
+			return SelectorEngine.find(OPEN_SELECTOR$1).map((element) => Modal.getInstance(element)).filter((modal) => modal?._parent === this);
+		}
+		_stackOnParent(parent) {
+			parent._focustrap.deactivate();
+			parent._element.classList.add(CLASS_NAME_STACKED);
+			const zIndex = Number.parseInt(window.getComputedStyle(parent._element).zIndex, 10);
+			if (Number.isNaN(zIndex)) return;
+			this._element.style.zIndex = `${zIndex + STACK_ZINDEX_STEP}`;
+			this._backdrop._getElement().style.zIndex = `${zIndex + STACK_ZINDEX_STEP / 2}`;
+		}
+		_unstackFromParent(parent) {
+			this._element.style.zIndex = "";
+			this._backdrop._getElement().style.zIndex = "";
+			parent._element.classList.remove(CLASS_NAME_STACKED);
+			if (parent._isShown && parent._config.focus) parent._focustrap.activate();
+		}
+		_isAnimated() {
+			return this._element.classList.contains(CLASS_NAME_FADE$3);
+		}
+		_triggerBackdropTransition() {
+			if (EventHandler.trigger(this._element, EVENT_HIDE_PREVENTED$1)?.defaultPrevented) return;
+			const isModalOverflowing = this._element.scrollHeight > document.documentElement.clientHeight;
+			const initialOverflowY = this._element.style.overflowY;
+			if (initialOverflowY === "hidden" || this._element.classList.contains(CLASS_NAME_STATIC)) return;
+			if (!isModalOverflowing) this._element.style.overflowY = "hidden";
+			this._element.classList.add(CLASS_NAME_STATIC);
+			this._queueCallback(() => {
+				this._element.classList.remove(CLASS_NAME_STATIC);
+				this._queueCallback(() => {
+					this._element.style.overflowY = initialOverflowY;
+				}, this._dialog);
+			}, this._dialog);
+			this._element.focus();
+		}
+		_adjustDialog() {
+			const isModalOverflowing = this._element.scrollHeight > document.documentElement.clientHeight;
+			const scrollbarWidth = this._scrollBar.getWidth();
+			const isBodyOverflowing = scrollbarWidth > 0;
+			if (isBodyOverflowing && !isModalOverflowing) {
+				const property = isRTL() ? "paddingLeft" : "paddingRight";
+				this._element.style[property] = `${scrollbarWidth}px`;
+			}
+			if (!isBodyOverflowing && isModalOverflowing) {
+				const property = isRTL() ? "paddingRight" : "paddingLeft";
+				this._element.style[property] = `${scrollbarWidth}px`;
+			}
+		}
+		_resetAdjustments() {
+			this._element.style.paddingLeft = "";
+			this._element.style.paddingRight = "";
+		}
+		static jQueryInterface(config, relatedTarget) {
+			return this.each(function() {
+				const data = Modal.getOrCreateInstance(this, config);
+				if (typeof config !== "string") return;
+				if (typeof data[config] === "undefined") throw new TypeError(`No method named "${config}"`);
+				data[config](relatedTarget);
+			});
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	EventHandler.on(document, EVENT_CLICK_DATA_API$2, SELECTOR_DATA_TOGGLE$11, function(event) {
+		const target = SelectorEngine.getElementFromSelector(this);
+		if (["A", "AREA"].includes(this.tagName)) event.preventDefault();
+		if (!target) return;
+		const data = Modal.getOrCreateInstance(target);
+		const alreadyOpen = SelectorEngine.findOne(OPEN_SELECTOR$1);
+		if (alreadyOpen && !(data._config.stacked && alreadyOpen !== target)) Modal.getInstance(alreadyOpen)?.hide();
+		data.toggle(this);
+	});
+	enableDismissTrigger(Modal);
+	defineJQueryPlugin(Modal);
 	// js/src/bootstrap/nav-overflow.ts
 	/**
 	* --------------------------------------------------------------------------
@@ -4701,12 +6702,12 @@
 	/**
 	* Constants
 	*/
-	var NAME$13 = "navoverflow";
-	var EVENT_KEY$7 = `.bs.navoverflow`;
-	var EVENT_UPDATE = `update${EVENT_KEY$7}`;
-	var EVENT_OVERFLOW = `overflow${EVENT_KEY$7}`;
-	var EVENT_RESIZE$1 = `resize${EVENT_KEY$7}`;
-	var EVENT_CLICK$3 = `click${EVENT_KEY$7}`;
+	var NAME$16 = "navoverflow";
+	var EVENT_KEY$8 = `.bs.navoverflow`;
+	var EVENT_UPDATE = `update${EVENT_KEY$8}`;
+	var EVENT_OVERFLOW = `overflow${EVENT_KEY$8}`;
+	var EVENT_RESIZE$1 = `resize${EVENT_KEY$8}`;
+	var EVENT_CLICK$4 = `click${EVENT_KEY$8}`;
 	var EVENT_TAB_SHOWN = "shown.bs.tab";
 	var CLASS_NAME_OVERFLOW = "nav-overflow";
 	var CLASS_NAME_OVERFLOW_MENU = "nav-overflow-menu";
@@ -4728,9 +6729,15 @@
 	var SELECTOR_MENU = ".dropdown-menu";
 	var SELECTOR_MENU_TOGGLE = "[data-bs-toggle=\"dropdown\"], [data-tblr-toggle=\"dropdown\"]";
 	var SELECTOR_ANY_TOGGLE = "[data-bs-toggle], [data-tblr-toggle]";
-	var SELECTOR_DATA_TOGGLE$6 = "[data-bs-toggle=\"nav-overflow\"], [data-tblr-toggle=\"nav-overflow\"]";
+	var SELECTOR_DATA_TOGGLE$10 = "[data-bs-toggle=\"nav-overflow\"], [data-tblr-toggle=\"nav-overflow\"]";
+	var ATTRIBUTES_TAB = [
+		"role",
+		"aria-selected",
+		"aria-controls",
+		"tabindex"
+	];
 	var DEFAULT_TEXT = "More";
-	var Default$12 = {
+	var Default$15 = {
 		collapseBelow: 0,
 		iconPlacement: "start",
 		menuPlacement: "bottom-end",
@@ -4739,7 +6746,7 @@
 		moreIcon: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" class=\"icon\"><path d=\"M4 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0\" /><path d=\"M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0\" /><path d=\"M18 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0\" /></svg>",
 		threshold: 0
 	};
-	var DefaultType$12 = {
+	var DefaultType$15 = {
 		collapseBelow: "(number|string)",
 		iconPlacement: "string",
 		menuPlacement: "string",
@@ -4754,8 +6761,13 @@
 	var NavOverflow = class NavOverflow extends BaseComponent {
 		constructor(element, config) {
 			super(element, config);
+			this._onTabShown = () => this._syncStates();
 			const nav = SelectorEngine.findOne(SELECTOR_NAV, this._element);
-			if (!nav) throw new TypeError(`${this._element.outerHTML} has no child ${SELECTOR_NAV} to collapse`);
+			if (!nav) {
+				const message = `${this._element.outerHTML} has no child ${SELECTOR_NAV} to collapse`;
+				super.dispose();
+				throw new TypeError(message);
+			}
 			this._nav = nav;
 			this._items = [];
 			this._overflowItems = [];
@@ -4773,13 +6785,13 @@
 			this._init();
 		}
 		static get Default() {
-			return Default$12;
+			return Default$15;
 		}
 		static get DefaultType() {
-			return DefaultType$12;
+			return DefaultType$15;
 		}
 		static get NAME() {
-			return NAME$13;
+			return NAME$16;
 		}
 		update() {
 			this._calculateOverflow();
@@ -4788,7 +6800,8 @@
 		dispose() {
 			this._resizeObserver?.disconnect();
 			if (this._resizeHandler) EventHandler.off(window, EVENT_RESIZE$1, this._resizeHandler);
-			EventHandler.off(this._element, EVENT_KEY$7);
+			EventHandler.off(this._element, EVENT_KEY$8);
+			EventHandler.off(this._element, EVENT_TAB_SHOWN, this._onTabShown);
 			this._restoreItems();
 			if (this._ownsToggle) this._overflowToggle?.closest(SELECTOR_NAV_ITEM)?.remove();
 			this._element.classList.remove(CLASS_NAME_INITIALIZED);
@@ -4803,7 +6816,7 @@
 				const link = SelectorEngine.findOne(SELECTOR_NAV_LINK, item);
 				if (link?.matches(SELECTOR_MENU_TOGGLE)) this._findItemMenu(item, link);
 			}
-			EventHandler.on(this._element, `${EVENT_TAB_SHOWN}${EVENT_KEY$7}`, () => this._syncStates());
+			EventHandler.on(this._element, EVENT_TAB_SHOWN, this._onTabShown);
 			this._collapseBelow = this._resolveCollapseBelow();
 			this._createOverflowMenu();
 			this._setupResizeObserver();
@@ -4970,7 +6983,7 @@
 			const clonedLink = this._cloneAsMenuItem(link);
 			if (link.matches(SELECTOR_ANY_TOGGLE)) {
 				this._removeDataAttributes(clonedLink);
-				EventHandler.on(clonedLink, EVENT_CLICK$3, (event) => {
+				EventHandler.on(clonedLink, EVENT_CLICK$4, (event) => {
 					event.preventDefault();
 					link.click();
 					this._syncStates();
@@ -4992,6 +7005,7 @@
 			clonedLink.className = "dropdown-item";
 			clonedLink.removeAttribute("id");
 			this._clones.set(clonedLink, link);
+			if (clonedLink.getAttribute("role") === "tab") for (const name of ATTRIBUTES_TAB) clonedLink.removeAttribute(name);
 			if (this._isActive(link)) clonedLink.classList.add(CLASS_NAME_ACTIVE$4);
 			if (link.classList.contains("disabled") || link.hasAttribute("disabled")) clonedLink.classList.add("disabled");
 			if (submenu) {
@@ -5033,11 +7047,13 @@
 			menu.classList.remove(CLASS_NAME_SHOW$4);
 		}
 		_restoreRelocatedMenus() {
-			for (const { menu, parent, nextSibling } of this._relocatedMenus.values()) {
+			for (const [item, { menu, parent, nextSibling }] of this._relocatedMenus) {
 				const toggle = menu.previousElementSibling;
 				if (toggle?.matches(SELECTOR_MENU_TOGGLE)) this._resetMenu(toggle, menu);
 				if (nextSibling) nextSibling.before(menu);
 				else parent.append(menu);
+				const link = SelectorEngine.findOne(SELECTOR_NAV_LINK, item);
+				if (link) Dropdown.getInstance(link)?.dispose();
 			}
 			this._relocatedMenus.clear();
 		}
@@ -5048,7 +7064,7 @@
 			this._clearMenu();
 		}
 		_clearMenu() {
-			for (const clonedLink of this._clones.keys()) EventHandler.off(clonedLink, EVENT_KEY$7);
+			for (const clonedLink of this._clones.keys()) EventHandler.off(clonedLink, EVENT_KEY$8);
 			this._clones.clear();
 			this._overflowMenu?.replaceChildren();
 			this._overflowItems = [];
@@ -5065,8 +7081,9 @@
 	/**
 	* Data API implementation
 	*/
-	onDOMContentLoaded(() => {
-		for (const element of SelectorEngine.find(SELECTOR_DATA_TOGGLE$6)) NavOverflow.getOrCreateInstance(element);
+	registerPlugin(NavOverflow, {
+		selector: SELECTOR_DATA_TOGGLE$10,
+		when: "ready"
 	});
 	/**
 	* jQuery
@@ -5082,34 +7099,35 @@
 	/**
 	* Constants
 	*/
-	var NAME$12 = "offcanvas";
-	var EVENT_KEY$6 = `.bs.offcanvas`;
-	var DATA_API_KEY$1 = ".data-api";
-	var EVENT_LOAD_DATA_API$2 = `load${EVENT_KEY$6}${DATA_API_KEY$1}`;
-	var ESCAPE_KEY = "Escape";
+	var NAME$15 = "offcanvas";
+	var EVENT_KEY$7 = `.bs.offcanvas`;
+	var DATA_API_KEY = ".data-api";
+	var ESCAPE_KEY$1 = "Escape";
 	var CLASS_NAME_SHOW$3 = "show";
 	var CLASS_NAME_SHOWING$1 = "showing";
 	var CLASS_NAME_HIDING = "hiding";
 	var CLASS_NAME_BACKDROP = "offcanvas-backdrop";
 	var OPEN_SELECTOR = ".offcanvas.show";
-	var EVENT_SHOW$3 = `show${EVENT_KEY$6}`;
-	var EVENT_SHOWN$3 = `shown${EVENT_KEY$6}`;
-	var EVENT_HIDE$3 = `hide${EVENT_KEY$6}`;
-	var EVENT_HIDE_PREVENTED = `hidePrevented${EVENT_KEY$6}`;
-	var EVENT_HIDDEN$3 = `hidden${EVENT_KEY$6}`;
-	var EVENT_RESIZE = `resize${EVENT_KEY$6}`;
-	var EVENT_CLICK_DATA_API$1 = `click${EVENT_KEY$6}${DATA_API_KEY$1}`;
-	var EVENT_KEYDOWN_DISMISS = `keydown.dismiss${EVENT_KEY$6}`;
-	var SELECTOR_DATA_TOGGLE$5 = "[data-bs-toggle=\"offcanvas\"], [data-tblr-toggle=\"offcanvas\"]";
-	var Default$11 = {
+	var EVENT_SHOW$3 = `show${EVENT_KEY$7}`;
+	var EVENT_SHOWN$3 = `shown${EVENT_KEY$7}`;
+	var EVENT_HIDE$3 = `hide${EVENT_KEY$7}`;
+	var EVENT_HIDE_PREVENTED = `hidePrevented${EVENT_KEY$7}`;
+	var EVENT_HIDDEN$3 = `hidden${EVENT_KEY$7}`;
+	var EVENT_RESIZE = `resize${EVENT_KEY$7}`;
+	var EVENT_CLICK_DATA_API$1 = `click${EVENT_KEY$7}${DATA_API_KEY}`;
+	var EVENT_KEYDOWN_DISMISS = `keydown.dismiss${EVENT_KEY$7}`;
+	var SELECTOR_DATA_TOGGLE$9 = "[data-bs-toggle=\"offcanvas\"], [data-tblr-toggle=\"offcanvas\"]";
+	var Default$14 = {
 		backdrop: true,
 		keyboard: true,
-		scroll: false
+		scroll: false,
+		swipe: true
 	};
-	var DefaultType$11 = {
+	var DefaultType$14 = {
 		backdrop: "(boolean|string)",
 		keyboard: "boolean",
-		scroll: "boolean"
+		scroll: "boolean",
+		swipe: "boolean"
 	};
 	/**
 	* Class definition
@@ -5118,30 +7136,36 @@
 		constructor(element, config) {
 			super(element, config);
 			this._isShown = false;
+			this._locksScroll = false;
 			this._returnFocusTarget = null;
+			this._swipeHelper = null;
 			this._backdrop = this._initializeBackDrop();
 			this._focustrap = this._initializeFocusTrap();
 			this._addEventListeners();
+			this._initSwipe();
 		}
 		static get Default() {
-			return Default$11;
+			return Default$14;
 		}
 		static get DefaultType() {
-			return DefaultType$11;
+			return DefaultType$14;
 		}
 		static get NAME() {
-			return NAME$12;
+			return NAME$15;
 		}
 		toggle(relatedTarget) {
 			return this._isShown ? this.hide() : this.show(relatedTarget);
 		}
 		show(relatedTarget) {
-			if (this._isShown) return;
-			if (EventHandler.trigger(this._element, EVENT_SHOW$3, { relatedTarget })?.defaultPrevented) return;
+			if (this._isShown) return resolved();
+			if (EventHandler.trigger(this._element, EVENT_SHOW$3, { relatedTarget })?.defaultPrevented) return resolved();
 			this._returnFocusTarget = getFocusReturnTarget(relatedTarget, this._element);
 			this._isShown = true;
 			this._backdrop.show();
-			if (!this._config.scroll) new ScrollBarHelper().hide();
+			if (!this._config.scroll) {
+				new ScrollBarHelper().hide();
+				this._locksScroll = true;
+			}
 			this._element.setAttribute("aria-modal", "true");
 			this._element.setAttribute("role", "dialog");
 			this._element.classList.add(CLASS_NAME_SHOWING$1);
@@ -5151,11 +7175,11 @@
 				this._element.classList.remove(CLASS_NAME_SHOWING$1);
 				EventHandler.trigger(this._element, EVENT_SHOWN$3, { relatedTarget });
 			};
-			this._queueCallback(completeCallBack, this._element, true);
+			return this._queueCallback(completeCallBack, this._element, true);
 		}
 		hide() {
-			if (!this._isShown) return;
-			if (EventHandler.trigger(this._element, EVENT_HIDE$3)?.defaultPrevented) return;
+			if (!this._isShown) return resolved();
+			if (EventHandler.trigger(this._element, EVENT_HIDE$3)?.defaultPrevented) return resolved();
 			this._focustrap.deactivate();
 			this._element.blur();
 			this._isShown = false;
@@ -5168,16 +7192,24 @@
 				this._element.classList.remove(CLASS_NAME_SHOW$3, CLASS_NAME_HIDING);
 				this._element.removeAttribute("aria-modal");
 				this._element.removeAttribute("role");
-				if (!this._config.scroll) new ScrollBarHelper().reset();
+				this._unlockScroll();
 				EventHandler.trigger(element, EVENT_HIDDEN$3);
 				if (!Offcanvas.getInstance(element)?._isShown) restoreFocus(returnFocusTarget, element);
 			};
-			this._queueCallback(completeCallback, this._element, true);
+			return this._queueCallback(completeCallback, this._element, true);
 		}
 		dispose() {
 			this._backdrop.dispose();
 			this._focustrap.deactivate();
+			this._swipeHelper?.dispose();
+			this._unlockScroll();
 			super.dispose();
+		}
+		_unlockScroll() {
+			if (this._locksScroll) {
+				this._locksScroll = false;
+				new ScrollBarHelper().reset();
+			}
 		}
 		_initializeBackDrop() {
 			const clickCallback = () => {
@@ -5201,13 +7233,31 @@
 		}
 		_addEventListeners() {
 			EventHandler.on(this._element, EVENT_KEYDOWN_DISMISS, (event) => {
-				if (event.key !== ESCAPE_KEY) return;
+				if (event.key !== ESCAPE_KEY$1) return;
 				if (this._config.keyboard) {
 					this.hide();
 					return;
 				}
 				EventHandler.trigger(this._element, EVENT_HIDE_PREVENTED);
 			});
+		}
+		_initSwipe() {
+			if (!this._config.swipe || !Swipe.isSupported()) return;
+			const dismiss = () => {
+				if (this._isShown && this._config.backdrop !== "static") this.hide();
+			};
+			const isRtl = document.documentElement.dir === "rtl";
+			const isEnd = this._element.classList.contains("offcanvas-end");
+			const isStart = this._element.classList.contains("offcanvas-start");
+			const isTop = this._element.classList.contains("offcanvas-top");
+			const isBottom = this._element.classList.contains("offcanvas-bottom");
+			const swipeConfig = {
+				leftCallback: isStart && !isRtl || isEnd && isRtl ? dismiss : null,
+				rightCallback: isEnd && !isRtl || isStart && isRtl ? dismiss : null,
+				upCallback: isTop ? dismiss : null,
+				downCallback: isBottom ? dismiss : null
+			};
+			this._swipeHelper = new Swipe(this._element, swipeConfig);
 		}
 		static jQueryInterface(config) {
 			return this.each(function() {
@@ -5221,22 +7271,25 @@
 	/**
 	* Data API implementation
 	*/
-	EventHandler.on(document, EVENT_CLICK_DATA_API$1, SELECTOR_DATA_TOGGLE$5, function(event) {
+	EventHandler.on(document, EVENT_CLICK_DATA_API$1, SELECTOR_DATA_TOGGLE$9, function(event) {
 		const target = SelectorEngine.getElementFromSelector(this);
 		if (["A", "AREA"].includes(this.tagName)) event.preventDefault();
 		if (!target) return;
 		if (isDisabled(this)) return;
 		const alreadyOpen = SelectorEngine.findOne(OPEN_SELECTOR);
-		if (alreadyOpen && alreadyOpen !== target) Offcanvas.getInstance(alreadyOpen).hide();
+		if (alreadyOpen && alreadyOpen !== target) Offcanvas.getInstance(alreadyOpen)?.hide();
 		Offcanvas.getOrCreateInstance(target).toggle(this);
 	});
-	EventHandler.on(window, EVENT_LOAD_DATA_API$2, () => {
-		for (const selector of SelectorEngine.find(OPEN_SELECTOR)) Offcanvas.getOrCreateInstance(selector).show();
+	registerPlugin(Offcanvas, {
+		selector: OPEN_SELECTOR,
+		filter: (element) => getComputedStyle(element).position === "fixed",
+		when: "load",
+		onCreate: (instance) => void instance.show()
 	});
 	EventHandler.on(window, EVENT_RESIZE, () => {
 		for (const element of SelectorEngine.find("[aria-modal][class*=show][class*=offcanvas-]")) if (getComputedStyle(element).position !== "fixed") Offcanvas.getOrCreateInstance(element).hide();
 	});
-	enableDismissTrigger(Offcanvas);
+	enableDismissTrigger(Offcanvas, "hide", ".offcanvas, .offcanvas-sm, .offcanvas-md, .offcanvas-lg, .offcanvas-xl, .offcanvas-xxl");
 	defineJQueryPlugin(Offcanvas);
 	// js/src/bootstrap/util/template-factory.ts
 	/**
@@ -5245,8 +7298,8 @@
 	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
 	* --------------------------------------------------------------------------
 	*/
-	var NAME$11 = "TemplateFactory";
-	var Default$10 = {
+	var NAME$14 = "TemplateFactory";
+	var Default$13 = {
 		allowList: DefaultAllowlist,
 		content: {},
 		extraClass: "",
@@ -5255,7 +7308,7 @@
 		sanitizeFn: null,
 		template: "<div></div>"
 	};
-	var DefaultType$10 = {
+	var DefaultType$13 = {
 		allowList: "object",
 		content: "object",
 		extraClass: "(string|function)",
@@ -5274,13 +7327,13 @@
 			this._config = this._getConfig(config);
 		}
 		static get Default() {
-			return Default$10;
+			return Default$13;
 		}
 		static get DefaultType() {
-			return DefaultType$10;
+			return DefaultType$13;
 		}
 		static get NAME() {
-			return NAME$11;
+			return NAME$14;
 		}
 		getContent() {
 			return Object.values(this._config.content).map((config) => this._resolvePossibleFunction(config)).filter(Boolean);
@@ -5358,7 +7411,7 @@
 	/**
 	* Constants
 	*/
-	var NAME$10 = "tooltip";
+	var NAME$13 = "tooltip";
 	var DISALLOWED_ATTRIBUTES = /* @__PURE__ */ new Set([
 		"sanitize",
 		"allowList",
@@ -5379,11 +7432,13 @@
 	var EVENT_SHOW$2 = "show";
 	var EVENT_SHOWN$2 = "shown";
 	var EVENT_INSERTED = "inserted";
-	var EVENT_CLICK$2 = "click";
+	var EVENT_CLICK$3 = "click";
 	var EVENT_FOCUSIN$1 = "focusin";
 	var EVENT_FOCUSOUT$1 = "focusout";
 	var EVENT_MOUSEENTER = "mouseenter";
 	var EVENT_MOUSELEAVE = "mouseleave";
+	var EVENT_KEYDOWN$1 = "keydown";
+	var ESCAPE_KEY = "Escape";
 	var AttachmentMap = {
 		AUTO: "auto",
 		TOP: "top",
@@ -5391,7 +7446,7 @@
 		BOTTOM: "bottom",
 		LEFT: isRTL() ? "right" : "left"
 	};
-	var Default$9 = {
+	var Default$12 = {
 		allowList: DefaultAllowlist,
 		animation: true,
 		boundary: "clippingParents",
@@ -5415,7 +7470,7 @@
 		title: "",
 		trigger: "hover focus"
 	};
-	var DefaultType$9 = {
+	var DefaultType$12 = {
 		allowList: "object",
 		animation: "boolean",
 		boundary: "(string|element)",
@@ -5452,17 +7507,30 @@
 			this._hideModalHandler = () => {
 				if (this._element) this.hide();
 			};
+			this._isHoverable = this._config.trigger.split(" ").includes(TRIGGER_HOVER);
+			this._escapeHandler = (event) => {
+				if (event.key === ESCAPE_KEY) this.hide();
+			};
+			this._tipHandler = (event) => {
+				const isEnter = event.type === "mouseover";
+				this._activeTrigger[TRIGGER_HOVER] = isEnter;
+				if (isEnter) {
+					clearTimeout(this._timeout);
+					this._settleTimeout?.();
+					this._enter();
+				} else this._leave();
+			};
 			this._setListeners();
 			if (!this._config.selector) this._fixTitle();
 		}
 		static get Default() {
-			return Default$9;
+			return Default$12;
 		}
 		static get DefaultType() {
-			return DefaultType$9;
+			return DefaultType$12;
 		}
 		static get NAME() {
-			return NAME$10;
+			return NAME$13;
 		}
 		enable() {
 			this._isEnabled = true;
@@ -5474,26 +7542,24 @@
 			this._isEnabled = !this._isEnabled;
 		}
 		toggle() {
-			if (!this._isEnabled) return;
-			if (this._isShown()) {
-				this._leave();
-				return;
-			}
-			this._enter();
+			if (!this._isEnabled) return resolved();
+			return this._isShown() ? this._leave() : this._enter();
 		}
 		dispose() {
 			clearTimeout(this._timeout);
+			this._settleTimeout?.();
 			EventHandler.off(this._element.closest(SELECTOR_MODAL), EVENT_MODAL_HIDE, this._hideModalHandler);
 			if (this._element.getAttribute("data-bs-original-title") || this._element.getAttribute("data-tblr-original-title")) this._element.setAttribute("title", this._element.getAttribute("data-bs-original-title") || this._element.getAttribute("data-tblr-original-title") || "");
+			if (this._isShown() && "ontouchstart" in document.documentElement) for (const element of Array.from(document.body.children)) EventHandler.off(element, "mouseover", noop);
 			this._disposePopper();
 			super.dispose();
 		}
 		show() {
 			if (this._element.style.display === "none") throw new Error("Please use show on visible elements");
-			if (!(this._isWithContent() && this._isEnabled)) return;
+			if (!(this._isWithContent() && this._isEnabled)) return resolved();
 			const showEvent = EventHandler.trigger(this._element, this.constructor.eventName(EVENT_SHOW$2));
 			const isInTheDom = (findShadowRoot(this._element) || this._element.ownerDocument.documentElement).contains(this._element);
-			if (showEvent?.defaultPrevented || !isInTheDom) return;
+			if (showEvent?.defaultPrevented || !isInTheDom) return resolved();
 			this._disposePopper();
 			const tip = this._getTipElement();
 			this._element.setAttribute("aria-describedby", tip.getAttribute("id"));
@@ -5504,18 +7570,21 @@
 			}
 			this._popper = this._createPopper(tip);
 			tip.classList.add(CLASS_NAME_SHOW$2);
+			this._toggleTipListeners(tip, true);
 			if ("ontouchstart" in document.documentElement) for (const element of Array.from(document.body.children)) EventHandler.on(element, "mouseover", noop);
 			const complete = () => {
 				EventHandler.trigger(this._element, this.constructor.eventName(EVENT_SHOWN$2));
 				if (this._isHovered === false) this._leave();
 				this._isHovered = false;
 			};
-			this._queueCallback(complete, this.tip, this._isAnimated());
+			return this._queueCallback(complete, this.tip, this._isAnimated());
 		}
 		hide() {
-			if (!this._isShown()) return;
-			if (EventHandler.trigger(this._element, this.constructor.eventName(EVENT_HIDE$2))?.defaultPrevented) return;
-			this._getTipElement().classList.remove(CLASS_NAME_SHOW$2);
+			if (!this._isShown()) return resolved();
+			if (EventHandler.trigger(this._element, this.constructor.eventName(EVENT_HIDE$2))?.defaultPrevented) return resolved();
+			const tip = this._getTipElement();
+			tip.classList.remove(CLASS_NAME_SHOW$2);
+			this._toggleTipListeners(tip, false);
 			if ("ontouchstart" in document.documentElement) for (const element of Array.from(document.body.children)) EventHandler.off(element, "mouseover", noop);
 			this._activeTrigger[TRIGGER_CLICK] = false;
 			this._activeTrigger[TRIGGER_FOCUS] = false;
@@ -5527,7 +7596,7 @@
 				this._element.removeAttribute("aria-describedby");
 				EventHandler.trigger(this._element, this.constructor.eventName(EVENT_HIDDEN$2));
 			};
-			this._queueCallback(complete, this.tip, this._isAnimated());
+			return this._queueCallback(complete, this.tip, this._isAnimated());
 		}
 		update() {
 			if (this._popper) this._popper.update();
@@ -5544,6 +7613,11 @@
 			if (!tip) return null;
 			tip.classList.remove(CLASS_NAME_FADE$2, CLASS_NAME_SHOW$2);
 			tip.classList.add(`bs-${this.constructor.NAME}-auto`);
+			if (this._isHoverable) {
+				tip.classList.add(`bs-${this.constructor.NAME}-hoverable`);
+				const offset = this._getOffset();
+				if (Array.isArray(offset)) tip.style.setProperty(`--tblr-${this.constructor.NAME}-bridge`, `${offset[1]}px`);
+			}
 			const tipId = getUID(this.constructor.NAME).toString();
 			tip.setAttribute("id", tipId);
 			if (this._isAnimated()) tip.classList.add(CLASS_NAME_FADE$2);
@@ -5572,7 +7646,9 @@
 			return this._resolvePossibleFunction(this._config.title) || this._element.getAttribute("data-bs-original-title") || this._element.getAttribute("data-tblr-original-title") || "";
 		}
 		_initializeOnDelegatedTarget(event) {
-			return this.constructor.getOrCreateInstance(event.delegateTarget, this._getDelegateConfig());
+			const context = this.constructor.getOrCreateInstance(event.delegateTarget, this._getDelegateConfig());
+			context._isHoverable = this._isHoverable;
+			return context;
 		}
 		_isAnimated() {
 			return this._config.animation || this.tip !== null && this.tip.classList.contains(CLASS_NAME_FADE$2);
@@ -5635,7 +7711,7 @@
 		}
 		_setListeners() {
 			const triggers = this._config.trigger.split(" ");
-			for (const trigger of triggers) if (trigger === "click") EventHandler.on(this._element, this.constructor.eventName(EVENT_CLICK$2), this._config.selector, (event) => {
+			for (const trigger of triggers) if (trigger === "click") EventHandler.on(this._element, this.constructor.eventName(EVENT_CLICK$3), this._config.selector, (event) => {
 				const context = this._initializeOnDelegatedTarget(event);
 				context._activeTrigger[TRIGGER_CLICK] = !(context._isShown() && context._activeTrigger[TRIGGER_CLICK]);
 				context.toggle();
@@ -5666,19 +7742,15 @@
 		_enter() {
 			if (this._isShown() || this._isHovered) {
 				this._isHovered = true;
-				return;
+				return resolved();
 			}
 			this._isHovered = true;
-			this._setTimeout(() => {
-				if (this._isHovered) this.show();
-			}, this._getDelay().show);
+			return this._setTimeout(() => this._isHovered ? this.show() : void 0, this._getDelay().show);
 		}
 		_leave() {
-			if (this._isWithActiveTrigger()) return;
+			if (this._isWithActiveTrigger()) return resolved();
 			this._isHovered = false;
-			this._setTimeout(() => {
-				if (!this._isHovered) this.hide();
-			}, this._getDelay().hide);
+			return this._setTimeout(() => !this._isHovered ? this.hide() : void 0, this._getDelay().hide);
 		}
 		_getDelay() {
 			const { delay } = this._config;
@@ -5689,7 +7761,18 @@
 		}
 		_setTimeout(handler, timeout) {
 			clearTimeout(this._timeout);
-			this._timeout = setTimeout(handler, timeout);
+			this._settleTimeout?.();
+			return new Promise((resolve) => {
+				this._settleTimeout = resolve;
+				this._timeout = setTimeout(() => {
+					this._settleTimeout = void 0;
+					try {
+						resolve(handler());
+					} finally {
+						resolve();
+					}
+				}, timeout);
+			});
 		}
 		_isWithActiveTrigger() {
 			return Object.values(this._activeTrigger).includes(true);
@@ -5725,7 +7808,18 @@
 			config.trigger = "manual";
 			return config;
 		}
+		_toggleTipListeners(tip, add) {
+			const method = add ? "on" : "off";
+			const eventName = (name) => this.constructor.eventName(name);
+			if (add) this._element.ownerDocument.addEventListener(EVENT_KEYDOWN$1, this._escapeHandler, true);
+			else this._element.ownerDocument.removeEventListener(EVENT_KEYDOWN$1, this._escapeHandler, true);
+			if (tip && this._isHoverable) {
+				EventHandler[method](tip, eventName(EVENT_MOUSEENTER), this._tipHandler);
+				EventHandler[method](tip, eventName(EVENT_MOUSELEAVE), this._tipHandler);
+			}
+		}
 		_disposePopper() {
+			this._toggleTipListeners(this.tip, false);
 			if (this._popper) {
 				this._popper.destroy();
 				this._popper = null;
@@ -5755,10 +7849,10 @@
 	/**
 	* Constants
 	*/
-	var NAME$9 = "popover";
+	var NAME$12 = "popover";
 	var SELECTOR_TITLE = ".popover-header";
 	var SELECTOR_CONTENT = ".popover-body";
-	var Default$8 = {
+	var Default$11 = {
 		...Tooltip.Default,
 		content: "",
 		offset: [0, 8],
@@ -5766,7 +7860,7 @@
 		template: "<div class=\"popover\" role=\"tooltip\"><div class=\"popover-arrow\"></div><h3 class=\"popover-header\"></h3><div class=\"popover-body\"></div></div>",
 		trigger: "click"
 	};
-	var DefaultType$8 = {
+	var DefaultType$11 = {
 		...Tooltip.DefaultType,
 		content: "(null|string|element|function)"
 	};
@@ -5778,13 +7872,13 @@
 			super(element, config);
 		}
 		static get Default() {
-			return Default$8;
+			return Default$11;
 		}
 		static get DefaultType() {
-			return DefaultType$8;
+			return DefaultType$11;
 		}
 		static get NAME() {
-			return NAME$9;
+			return NAME$12;
 		}
 		_isWithContent() {
 			return Boolean(this._getTitle() || this._getContent());
@@ -5815,12 +7909,10 @@
 	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
 	* --------------------------------------------------------------------------
 	*/
-	var NAME$8 = "scrollspy";
-	var EVENT_KEY$5 = `.bs.scrollspy`;
-	var DATA_API_KEY = ".data-api";
-	var EVENT_ACTIVATE = `activate${EVENT_KEY$5}`;
-	var EVENT_CLICK$1 = `click${EVENT_KEY$5}`;
-	var EVENT_LOAD_DATA_API$1 = `load${EVENT_KEY$5}${DATA_API_KEY}`;
+	var NAME$11 = "scrollspy";
+	var EVENT_KEY$6 = `.bs.scrollspy`;
+	var EVENT_ACTIVATE = `activate${EVENT_KEY$6}`;
+	var EVENT_CLICK$2 = `click${EVENT_KEY$6}`;
 	var CLASS_NAME_DROPDOWN_ITEM = "dropdown-item";
 	var CLASS_NAME_ACTIVE$3 = "active";
 	var SELECTOR_DATA_SPY = "[data-bs-spy=\"scroll\"], [data-tblr-spy=\"scroll\"]";
@@ -5829,8 +7921,8 @@
 	var SELECTOR_NAV_LINKS = ".nav-link";
 	var SELECTOR_LINK_ITEMS = `${SELECTOR_NAV_LINKS}, .nav-item > ${SELECTOR_NAV_LINKS}, .list-group-item`;
 	var SELECTOR_DROPDOWN = ".dropdown";
-	var SELECTOR_DROPDOWN_TOGGLE$1 = ".dropdown-toggle";
-	var Default$7 = {
+	var SELECTOR_DROPDOWN_TOGGLE$2 = ".dropdown-toggle";
+	var Default$10 = {
 		offset: null,
 		rootMargin: "0px 0px -25%",
 		smoothScroll: false,
@@ -5841,7 +7933,7 @@
 			1
 		]
 	};
-	var DefaultType$7 = {
+	var DefaultType$10 = {
 		offset: "(number|null)",
 		rootMargin: "string",
 		smoothScroll: "boolean",
@@ -5863,13 +7955,13 @@
 			this.refresh();
 		}
 		static get Default() {
-			return Default$7;
+			return Default$10;
 		}
 		static get DefaultType() {
-			return DefaultType$7;
+			return DefaultType$10;
 		}
 		static get NAME() {
-			return NAME$8;
+			return NAME$11;
 		}
 		refresh() {
 			this._initializeTargetsAndObservables();
@@ -5891,8 +7983,8 @@
 		}
 		_maybeEnableSmoothScroll() {
 			if (!this._config.smoothScroll) return;
-			EventHandler.off(this._config.target, EVENT_CLICK$1);
-			EventHandler.on(this._config.target, EVENT_CLICK$1, SELECTOR_TARGET_LINKS, (event) => {
+			EventHandler.off(this._config.target, EVENT_CLICK$2);
+			EventHandler.on(this._config.target, EVENT_CLICK$2, SELECTOR_TARGET_LINKS, (event) => {
 				const observableSection = this._observableSections.get(event.target.hash);
 				if (observableSection) {
 					event.preventDefault();
@@ -5964,7 +8056,7 @@
 		}
 		_activateParents(target) {
 			if (target.classList.contains(CLASS_NAME_DROPDOWN_ITEM)) {
-				SelectorEngine.findOne(SELECTOR_DROPDOWN_TOGGLE$1, target.closest(SELECTOR_DROPDOWN)).classList.add(CLASS_NAME_ACTIVE$3);
+				SelectorEngine.findOne(SELECTOR_DROPDOWN_TOGGLE$2, target.closest(SELECTOR_DROPDOWN)).classList.add(CLASS_NAME_ACTIVE$3);
 				return;
 			}
 			for (const listGroup of SelectorEngine.parents(target, SELECTOR_NAV_LIST_GROUP)) for (const item of SelectorEngine.prev(listGroup, SELECTOR_LINK_ITEMS)) item.classList.add(CLASS_NAME_ACTIVE$3);
@@ -5983,8 +8075,9 @@
 			});
 		}
 	};
-	EventHandler.on(window, EVENT_LOAD_DATA_API$1, () => {
-		for (const spy of SelectorEngine.find(SELECTOR_DATA_SPY)) ScrollSpy.getOrCreateInstance(spy);
+	registerPlugin(ScrollSpy, {
+		selector: SELECTOR_DATA_SPY,
+		when: "load"
 	});
 	defineJQueryPlugin(ScrollSpy);
 	// js/src/bootstrap/tab.ts
@@ -5994,15 +8087,14 @@
 	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
 	* --------------------------------------------------------------------------
 	*/
-	var NAME$7 = "tab";
-	var EVENT_KEY$4 = `.bs.tab`;
-	var EVENT_HIDE$1 = `hide${EVENT_KEY$4}`;
-	var EVENT_HIDDEN$1 = `hidden${EVENT_KEY$4}`;
-	var EVENT_SHOW$1 = `show${EVENT_KEY$4}`;
-	var EVENT_SHOWN$1 = `shown${EVENT_KEY$4}`;
-	var EVENT_CLICK_DATA_API = `click${EVENT_KEY$4}`;
-	var EVENT_KEYDOWN = `keydown${EVENT_KEY$4}`;
-	var EVENT_LOAD_DATA_API = `load${EVENT_KEY$4}`;
+	var NAME$10 = "tab";
+	var EVENT_KEY$5 = `.bs.tab`;
+	var EVENT_HIDE$1 = `hide${EVENT_KEY$5}`;
+	var EVENT_HIDDEN$1 = `hidden${EVENT_KEY$5}`;
+	var EVENT_SHOW$1 = `show${EVENT_KEY$5}`;
+	var EVENT_SHOWN$1 = `shown${EVENT_KEY$5}`;
+	var EVENT_CLICK_DATA_API = `click${EVENT_KEY$5}`;
+	var EVENT_KEYDOWN = `keydown${EVENT_KEY$5}`;
 	var ARROW_LEFT_KEY = "ArrowLeft";
 	var ARROW_RIGHT_KEY = "ArrowRight";
 	var ARROW_UP_KEY = "ArrowUp";
@@ -6013,14 +8105,16 @@
 	var CLASS_NAME_FADE$1 = "fade";
 	var CLASS_NAME_SHOW$1 = "show";
 	var CLASS_DROPDOWN = "dropdown";
-	var SELECTOR_DROPDOWN_TOGGLE = ".dropdown-toggle";
+	var SELECTOR_DROPDOWN_TOGGLE$1 = ".dropdown-toggle";
 	var SELECTOR_DROPDOWN_MENU = ".dropdown-menu";
-	var NOT_SELECTOR_DROPDOWN_TOGGLE = `:not(${SELECTOR_DROPDOWN_TOGGLE})`;
+	var SELECTOR_NAV_OVERFLOW_TOGGLE = ".nav-overflow-toggle";
+	var SELECTOR_NAV_OVERFLOW_MENU = ".nav-overflow-menu";
+	var NOT_SELECTOR_DROPDOWN_TOGGLE = `:not(${SELECTOR_DROPDOWN_TOGGLE$1})`;
 	var SELECTOR_TAB_PANEL = ".list-group, .nav, [role=\"tablist\"]";
 	var SELECTOR_OUTER = ".nav-item, .list-group-item";
 	var SELECTOR_INNER = `.nav-link${NOT_SELECTOR_DROPDOWN_TOGGLE}, .list-group-item${NOT_SELECTOR_DROPDOWN_TOGGLE}, [role="tab"]${NOT_SELECTOR_DROPDOWN_TOGGLE}`;
-	var SELECTOR_DATA_TOGGLE$4 = "[data-bs-toggle=\"tab\"], [data-bs-toggle=\"pill\"], [data-bs-toggle=\"list\"], [data-tblr-toggle=\"tab\"], [data-tblr-toggle=\"pill\"], [data-tblr-toggle=\"list\"]";
-	var SELECTOR_INNER_ELEM = `${SELECTOR_INNER}, ${SELECTOR_DATA_TOGGLE$4}`;
+	var SELECTOR_DATA_TOGGLE$8 = "[data-bs-toggle=\"tab\"], [data-bs-toggle=\"pill\"], [data-bs-toggle=\"list\"], [data-tblr-toggle=\"tab\"], [data-tblr-toggle=\"pill\"], [data-tblr-toggle=\"list\"]";
+	var SELECTOR_INNER_ELEM = `${SELECTOR_INNER}, ${SELECTOR_DATA_TOGGLE$8}`;
 	var SELECTOR_DATA_TOGGLE_ACTIVE = `.${CLASS_NAME_ACTIVE$2}[data-bs-toggle="tab"], .${CLASS_NAME_ACTIVE$2}[data-bs-toggle="pill"], .${CLASS_NAME_ACTIVE$2}[data-bs-toggle="list"], .${CLASS_NAME_ACTIVE$2}[data-tblr-toggle="tab"], .${CLASS_NAME_ACTIVE$2}[data-tblr-toggle="pill"], .${CLASS_NAME_ACTIVE$2}[data-tblr-toggle="list"]`;
 	var Tab = class Tab extends BaseComponent {
 		constructor(element) {
@@ -6031,38 +8125,37 @@
 			EventHandler.on(this._element, EVENT_KEYDOWN, (event) => this._keydown(event));
 		}
 		static get NAME() {
-			return NAME$7;
+			return NAME$10;
 		}
 		show() {
 			const innerElem = this._element;
-			if (this._elemIsActive(innerElem)) return;
+			if (this._elemIsActive(innerElem)) return resolved();
 			const active = this._getActiveElem();
 			const hideEvent = active ? EventHandler.trigger(active, EVENT_HIDE$1, { relatedTarget: innerElem }) : null;
-			if (EventHandler.trigger(innerElem, EVENT_SHOW$1, { relatedTarget: active })?.defaultPrevented || hideEvent?.defaultPrevented) return;
-			this._deactivate(active, innerElem);
-			this._activate(innerElem, active);
+			if (EventHandler.trigger(innerElem, EVENT_SHOW$1, { relatedTarget: active })?.defaultPrevented || hideEvent?.defaultPrevented) return resolved();
+			return settle([this._deactivate(active, innerElem), this._activate(innerElem, active)]);
 		}
 		_activate(element, relatedElem) {
-			if (!element) return;
+			if (!element) return resolved();
 			element.classList.add(CLASS_NAME_ACTIVE$2);
-			this._activate(SelectorEngine.getElementFromSelector(element));
+			const panelTransition = this._activate(SelectorEngine.getElementFromSelector(element));
 			const complete = () => {
 				if (element.getAttribute("role") !== "tab") {
 					element.classList.add(CLASS_NAME_SHOW$1);
-					return;
+					return this._queueCallback(noop, element, element.classList.contains(CLASS_NAME_FADE$1));
 				}
 				element.removeAttribute("tabindex");
 				element.setAttribute("aria-selected", "true");
 				this._toggleDropDown(element, true);
 				EventHandler.trigger(element, EVENT_SHOWN$1, { relatedTarget: relatedElem });
 			};
-			this._queueCallback(complete, element, element.classList.contains(CLASS_NAME_FADE$1));
+			return settle([panelTransition, this._queueCallback(complete, element, element.classList.contains(CLASS_NAME_FADE$1))]);
 		}
 		_deactivate(element, relatedElem) {
-			if (!element) return;
+			if (!element) return resolved();
 			element.classList.remove(CLASS_NAME_ACTIVE$2);
 			element.blur();
-			this._deactivate(SelectorEngine.getElementFromSelector(element));
+			const panelTransition = this._deactivate(SelectorEngine.getElementFromSelector(element));
 			const complete = () => {
 				if (element.getAttribute("role") !== "tab") {
 					element.classList.remove(CLASS_NAME_SHOW$1);
@@ -6073,7 +8166,7 @@
 				this._toggleDropDown(element, false);
 				EventHandler.trigger(element, EVENT_HIDDEN$1, { relatedTarget: relatedElem });
 			};
-			this._queueCallback(complete, element, element.classList.contains(CLASS_NAME_FADE$1));
+			return settle([panelTransition, this._queueCallback(complete, element, element.classList.contains(CLASS_NAME_FADE$1))]);
 		}
 		_keydown(event) {
 			if (![
@@ -6086,7 +8179,7 @@
 			].includes(event.key)) return;
 			event.stopPropagation();
 			event.preventDefault();
-			const children = this._getChildren().filter((element) => !isDisabled(element));
+			const children = this._getChildren().filter((element) => !isDisabled(element) && isVisible(element));
 			let nextActiveElement;
 			if ([HOME_KEY, END_KEY].includes(event.key)) nextActiveElement = children[event.key === HOME_KEY ? 0 : children.length - 1];
 			else {
@@ -6099,7 +8192,7 @@
 			}
 		}
 		_getChildren() {
-			return SelectorEngine.find(SELECTOR_INNER_ELEM, this._parent);
+			return SelectorEngine.find(SELECTOR_INNER_ELEM, this._parent).filter((child) => !child.matches(SELECTOR_NAV_OVERFLOW_TOGGLE) && !child.closest(SELECTOR_NAV_OVERFLOW_MENU));
 		}
 		_getActiveElem() {
 			return this._getChildren().find((child) => this._elemIsActive(child)) || null;
@@ -6131,7 +8224,7 @@
 				const el = SelectorEngine.findOne(selector, outerElem);
 				if (el) el.classList.toggle(className, open);
 			};
-			toggle(SELECTOR_DROPDOWN_TOGGLE, CLASS_NAME_ACTIVE$2);
+			toggle(SELECTOR_DROPDOWN_TOGGLE$1, CLASS_NAME_ACTIVE$2);
 			toggle(SELECTOR_DROPDOWN_MENU, CLASS_NAME_SHOW$1);
 			outerElem.setAttribute("aria-expanded", String(open));
 		}
@@ -6156,13 +8249,14 @@
 			});
 		}
 	};
-	EventHandler.on(document, EVENT_CLICK_DATA_API, SELECTOR_DATA_TOGGLE$4, function(event) {
+	EventHandler.on(document, EVENT_CLICK_DATA_API, SELECTOR_DATA_TOGGLE$8, function(event) {
 		if (["A", "AREA"].includes(this.tagName)) event.preventDefault();
 		if (isDisabled(this)) return;
 		Tab.getOrCreateInstance(this).show();
 	});
-	EventHandler.on(window, EVENT_LOAD_DATA_API, () => {
-		for (const element of SelectorEngine.find(SELECTOR_DATA_TOGGLE_ACTIVE)) Tab.getOrCreateInstance(element);
+	registerPlugin(Tab, {
+		selector: SELECTOR_DATA_TOGGLE_ACTIVE,
+		when: "load"
 	});
 	defineJQueryPlugin(Tab);
 	// js/src/bootstrap/toast.ts
@@ -6172,26 +8266,26 @@
 	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
 	* --------------------------------------------------------------------------
 	*/
-	var NAME$6 = "toast";
-	var EVENT_KEY$3 = `.bs.toast`;
-	var EVENT_MOUSEOVER = `mouseover${EVENT_KEY$3}`;
-	var EVENT_MOUSEOUT = `mouseout${EVENT_KEY$3}`;
-	var EVENT_FOCUSIN = `focusin${EVENT_KEY$3}`;
-	var EVENT_FOCUSOUT = `focusout${EVENT_KEY$3}`;
-	var EVENT_HIDE = `hide${EVENT_KEY$3}`;
-	var EVENT_HIDDEN = `hidden${EVENT_KEY$3}`;
-	var EVENT_SHOW = `show${EVENT_KEY$3}`;
-	var EVENT_SHOWN = `shown${EVENT_KEY$3}`;
+	var NAME$9 = "toast";
+	var EVENT_KEY$4 = `.bs.toast`;
+	var EVENT_MOUSEOVER = `mouseover${EVENT_KEY$4}`;
+	var EVENT_MOUSEOUT = `mouseout${EVENT_KEY$4}`;
+	var EVENT_FOCUSIN = `focusin${EVENT_KEY$4}`;
+	var EVENT_FOCUSOUT = `focusout${EVENT_KEY$4}`;
+	var EVENT_HIDE = `hide${EVENT_KEY$4}`;
+	var EVENT_HIDDEN = `hidden${EVENT_KEY$4}`;
+	var EVENT_SHOW = `show${EVENT_KEY$4}`;
+	var EVENT_SHOWN = `shown${EVENT_KEY$4}`;
 	var CLASS_NAME_FADE = "fade";
 	var CLASS_NAME_HIDE = "hide";
 	var CLASS_NAME_SHOW = "show";
 	var CLASS_NAME_SHOWING = "showing";
-	var DefaultType$6 = {
+	var DefaultType$9 = {
 		animation: "boolean",
 		autohide: "boolean",
 		delay: "number"
 	};
-	var Default$6 = {
+	var Default$9 = {
 		animation: true,
 		autohide: true,
 		delay: 5e3
@@ -6205,38 +8299,38 @@
 			this._setListeners();
 		}
 		static get Default() {
-			return Default$6;
+			return Default$9;
 		}
 		static get DefaultType() {
-			return DefaultType$6;
+			return DefaultType$9;
 		}
 		static get NAME() {
-			return NAME$6;
+			return NAME$9;
 		}
 		show() {
-			if (EventHandler.trigger(this._element, EVENT_SHOW)?.defaultPrevented) return;
+			if (EventHandler.trigger(this._element, EVENT_SHOW)?.defaultPrevented) return resolved();
 			this._clearTimeout();
 			if (this._config.animation) this._element.classList.add(CLASS_NAME_FADE);
 			const complete = () => {
 				this._element.classList.remove(CLASS_NAME_SHOWING);
 				EventHandler.trigger(this._element, EVENT_SHOWN);
-				this._maybeScheduleHide();
+				if (this._config) this._maybeScheduleHide();
 			};
 			this._element.classList.remove(CLASS_NAME_HIDE);
 			reflow(this._element);
 			this._element.classList.add(CLASS_NAME_SHOW, CLASS_NAME_SHOWING);
-			this._queueCallback(complete, this._element, this._config.animation);
+			return this._queueCallback(complete, this._element, this._config.animation);
 		}
 		hide() {
-			if (!this.isShown()) return;
-			if (EventHandler.trigger(this._element, EVENT_HIDE)?.defaultPrevented) return;
+			if (!this.isShown()) return resolved();
+			if (EventHandler.trigger(this._element, EVENT_HIDE)?.defaultPrevented) return resolved();
 			const complete = () => {
 				this._element.classList.add(CLASS_NAME_HIDE);
 				this._element.classList.remove(CLASS_NAME_SHOWING, CLASS_NAME_SHOW);
 				EventHandler.trigger(this._element, EVENT_HIDDEN);
 			};
 			this._element.classList.add(CLASS_NAME_SHOWING);
-			this._queueCallback(complete, this._element, this._config.animation);
+			return this._queueCallback(complete, this._element, this._config.animation);
 		}
 		dispose() {
 			this._clearTimeout();
@@ -6292,6 +8386,80 @@
 	};
 	enableDismissTrigger(Toast);
 	defineJQueryPlugin(Toast);
+	// js/src/bootstrap/toggler.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Bootstrap toggler.ts
+	* Licensed under MIT (https://github.com/twbs/bootstrap/blob/main/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$8 = "toggler";
+	var EVENT_KEY$3 = `.bs.toggler`;
+	var EVENT_TOGGLE$1 = `toggle${EVENT_KEY$3}`;
+	var EVENT_TOGGLED = `toggled${EVENT_KEY$3}`;
+	var EVENT_CLICK$1 = "click";
+	var SELECTOR_DATA_TOGGLE$7 = ":is([data-bs-toggle=\"toggler\"], [data-tblr-toggle=\"toggler\"])";
+	var DefaultType$8 = {
+		attribute: "string",
+		value: "(string|number|boolean|null)"
+	};
+	var Default$8 = {
+		attribute: "class",
+		value: null
+	};
+	/**
+	* Class definition
+	*/
+	var Toggler = class Toggler extends BaseComponent {
+		constructor(element, config) {
+			super(element, config ?? void 0);
+		}
+		static get Default() {
+			return Default$8;
+		}
+		static get DefaultType() {
+			return DefaultType$8;
+		}
+		static get NAME() {
+			return NAME$8;
+		}
+		toggle() {
+			if (EventHandler.trigger(this._element, EVENT_TOGGLE$1)?.defaultPrevented) return;
+			this._execute();
+			EventHandler.trigger(this._element, EVENT_TOGGLED);
+		}
+		_execute() {
+			const { attribute, value } = this._config;
+			if (attribute === "id") return;
+			if (value === null || value === void 0) return;
+			if (attribute === "class") {
+				for (const className of String(value).split(/\s+/).filter(Boolean)) this._element.classList.toggle(className);
+				return;
+			}
+			if (this._element.getAttribute(attribute) === String(value)) {
+				this._element.removeAttribute(attribute);
+				return;
+			}
+			this._element.setAttribute(attribute, String(value));
+		}
+		static jQueryInterface(config) {
+			return this.each(function() {
+				const data = Toggler.getOrCreateInstance(this);
+				if (config === "toggle") data.toggle();
+			});
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	eventActionOnPlugin(Toggler, EVENT_CLICK$1, SELECTOR_DATA_TOGGLE$7, "toggle");
+	/**
+	* jQuery
+	*/
+	defineJQueryPlugin(Toggler);
 	// js/src/bootstrap.ts
 	var bootstrap = {
 		Alert,
@@ -6306,30 +8474,41 @@
 		ScrollSpy,
 		Tab,
 		Toast,
+		Toggler,
 		Tooltip
 	};
+	for (const Plugin of Object.values(bootstrap)) registerPlugin(Plugin);
+	// js/src/data-option.ts
+	/**
+	* Reads one option the way a component does: from its own data attribute
+	* first, then from the `data-bs-config` JSON.
+	*/
+	var dataOption = (element, key) => {
+		const value = Manipulator.getDataAttribute(element, key);
+		if (value !== null && value !== void 0) return value;
+		const config = Manipulator.getDataAttribute(element, "config");
+		return typeof config === "object" && config !== null ? config[key] : void 0;
+	};
 	// js/src/dropdown.ts
-	onDOMContentLoaded(() => {
-		for (const dropdownTriggerEl of document.querySelectorAll("[data-bs-toggle=\"dropdown\"], [data-tblr-toggle=\"dropdown\"]")) try {
-			const options = { boundary: Manipulator.getDataAttribute(dropdownTriggerEl, "boundary") === "viewport" ? document.documentElement : "clippingParents" };
-			Dropdown.getOrCreateInstance(dropdownTriggerEl, options);
-		} catch (error) {
-			console.error(error);
-		}
+	registerPlugin(Dropdown, {
+		selector: "[data-bs-toggle=\"dropdown\"], [data-tblr-toggle=\"dropdown\"]",
+		when: "ready",
+		config: (element) => ({ boundary: dataOption(element, "boundary") === "viewport" ? document.documentElement : "clippingParents" })
 	});
 	// js/src/sidebar.ts
+	var SELECTOR_DROPDOWN_TOGGLE = ":is([data-bs-toggle=\"dropdown\"], [data-tblr-toggle=\"dropdown\"])";
 	var syncSidebarToggles = (folded) => {
 		for (const toggle of document.querySelectorAll("[data-bs-toggle=\"sidebar-folded\"], [data-tblr-toggle=\"sidebar-folded\"]")) toggle.setAttribute("aria-pressed", String(folded));
 	};
 	var sidebarIsFolded = () => (document.documentElement.getAttribute("data-bs-sidebar") ?? "").startsWith("folded") || !!document.querySelector(".navbar-vertical.navbar-folded, .navbar-vertical.navbar-folded-hover");
 	var hideSidebarDropdowns = (except) => {
-		for (const toggle of document.querySelectorAll(".navbar-vertical [data-bs-toggle=\"dropdown\"][aria-expanded=\"true\"]")) if (toggle !== except) Dropdown.getInstance(toggle)?.hide();
+		for (const toggle of document.querySelectorAll(`.navbar-vertical ${SELECTOR_DROPDOWN_TOGGLE}[aria-expanded="true"]`)) if (toggle !== except) Dropdown.getInstance(toggle)?.hide();
 	};
 	document.addEventListener("click", (event) => {
 		if (!sidebarIsFolded()) return;
 		const target = event.target;
 		if (!(target instanceof Element) || target.closest(".navbar-vertical .dropdown-menu")) return;
-		hideSidebarDropdowns(target.closest(".navbar-vertical [data-bs-toggle=\"dropdown\"]"));
+		hideSidebarDropdowns(target.closest(`.navbar-vertical ${SELECTOR_DROPDOWN_TOGGLE}`));
 	});
 	document.addEventListener("mouseleave", (event) => {
 		const target = event.target;
@@ -6341,7 +8520,7 @@
 		syncSidebarToggles(folded);
 		if (folded) for (const menu of document.querySelectorAll(".navbar-vertical .dropdown-menu.show")) {
 			menu.classList.remove("show");
-			menu.parentElement?.querySelector("[data-bs-toggle=\"dropdown\"]")?.setAttribute("aria-expanded", "false");
+			menu.parentElement?.querySelector(SELECTOR_DROPDOWN_TOGGLE)?.setAttribute("aria-expanded", "false");
 		}
 	});
 	document.addEventListener("click", (event) => {
@@ -6358,34 +8537,28 @@
 		document.dispatchEvent(new CustomEvent("tabler:sidebar-folded", { detail: { folded: willFold } }));
 	});
 	// js/src/tooltip.ts
-	onDOMContentLoaded(() => {
-		for (const tooltipTriggerEl of document.querySelectorAll("[data-bs-toggle=\"tooltip\"], [data-tblr-toggle=\"tooltip\"]")) try {
-			const options = {
-				delay: Manipulator.getDataAttribute(tooltipTriggerEl, "delay") ?? {
-					show: 50,
-					hide: 50
-				},
-				placement: Manipulator.getDataAttribute(tooltipTriggerEl, "placement") ?? "auto"
-			};
-			Tooltip.getOrCreateInstance(tooltipTriggerEl, options);
-		} catch (error) {
-			console.error(error);
-		}
+	registerPlugin(Tooltip, {
+		selector: "[data-bs-toggle=\"tooltip\"], [data-tblr-toggle=\"tooltip\"]",
+		when: "ready",
+		config: (element) => ({
+			delay: dataOption(element, "delay") ?? {
+				show: 50,
+				hide: 50
+			},
+			placement: dataOption(element, "placement") ?? "auto"
+		})
 	});
 	// js/src/popover.ts
-	onDOMContentLoaded(() => {
-		for (const popoverTriggerEl of document.querySelectorAll("[data-bs-toggle=\"popover\"], [data-tblr-toggle=\"popover\"]")) try {
-			const options = {
-				delay: Manipulator.getDataAttribute(popoverTriggerEl, "delay") ?? {
-					show: 50,
-					hide: 50
-				},
-				placement: Manipulator.getDataAttribute(popoverTriggerEl, "placement") ?? "auto"
-			};
-			Popover.getOrCreateInstance(popoverTriggerEl, options);
-		} catch (error) {
-			console.error(error);
-		}
+	registerPlugin(Popover, {
+		selector: "[data-bs-toggle=\"popover\"], [data-tblr-toggle=\"popover\"]",
+		when: "ready",
+		config: (element) => ({
+			delay: dataOption(element, "delay") ?? {
+				show: 50,
+				hide: 50
+			},
+			placement: dataOption(element, "placement") ?? "auto"
+		})
 	});
 	// js/src/switch-icon.ts
 	/**
@@ -6397,18 +8570,18 @@
 	/**
 	* Constants
 	*/
-	var NAME$5 = "switch-icon";
-	var EVENT_KEY$2 = `.${`bs.${NAME$5}`}`;
+	var NAME$7 = "switch-icon";
+	var EVENT_KEY$2 = `.${`bs.${NAME$7}`}`;
 	var EVENT_CLICK = `click${EVENT_KEY$2}`;
 	var EVENT_TOGGLE = `toggle${EVENT_KEY$2}`;
-	var EVENT_CHANGE$2 = `change${EVENT_KEY$2}`;
+	var EVENT_CHANGE$3 = `change${EVENT_KEY$2}`;
 	var CLASS_NAME_ACTIVE$1 = "active";
 	var CLASS_NAME_DISABLED = "disabled";
 	var CLASS_NAME_LOADING = "switch-icon-loading";
 	var SELECTOR_SWITCH_ICON = ".switch-icon";
-	var SELECTOR_DATA_TOGGLE$3 = `[data-bs-toggle="${NAME$5}"], [data-tblr-toggle="${NAME$5}"]`;
-	var Default$5 = {};
-	var DefaultType$5 = {};
+	var SELECTOR_DATA_TOGGLE$6 = `[data-bs-toggle="${NAME$7}"], [data-tblr-toggle="${NAME$7}"]`;
+	var Default$7 = {};
+	var DefaultType$7 = {};
 	/**
 	* Class definition
 	*
@@ -6431,13 +8604,13 @@
 			});
 		}
 		static get Default() {
-			return Default$5;
+			return Default$7;
 		}
 		static get DefaultType() {
-			return DefaultType$5;
+			return DefaultType$7;
 		}
 		static get NAME() {
-			return NAME$5;
+			return NAME$7;
 		}
 		get isActive() {
 			return this.#iconElement.classList.contains(CLASS_NAME_ACTIVE$1);
@@ -6470,7 +8643,7 @@
 			if (!this._element) return;
 			this.#iconElement.classList.toggle(CLASS_NAME_ACTIVE$1, active);
 			this._element.setAttribute("aria-pressed", String(active));
-			EventHandler.trigger(this._element, EVENT_CHANGE$2, { active });
+			EventHandler.trigger(this._element, EVENT_CHANGE$3, { active });
 		}
 		#setLoading(loading) {
 			if (!this._element) return;
@@ -6482,7 +8655,7 @@
 	/**
 	* Data API implementation
 	*/
-	initAll(SELECTOR_DATA_TOGGLE$3, SwitchIcon);
+	registerPlugin(SwitchIcon, { selector: SELECTOR_DATA_TOGGLE$6 });
 	// js/src/tab.ts
 	var EnableActivationTabsFromLocationHash = () => {
 		const locationHash = window.location.hash;
@@ -6498,17 +8671,14 @@
 	};
 	onDOMContentLoaded(EnableActivationTabsFromLocationHash);
 	// js/src/toast.ts
-	onDOMContentLoaded(() => {
-		for (const toastTriggerEl of document.querySelectorAll("[data-bs-toggle=\"toast\"], [data-tblr-toggle=\"toast\"]")) try {
-			const toastEl = SelectorEngine.getElementFromSelector(toastTriggerEl);
-			if (!toastEl) continue;
-			const toast = Toast.getOrCreateInstance(toastEl);
-			toastTriggerEl.addEventListener("click", () => {
-				toast.show();
-			});
-		} catch (error) {
-			console.error(error);
-		}
+	var SELECTOR_DATA_TOGGLE$5 = "[data-bs-toggle=\"toast\"], [data-tblr-toggle=\"toast\"]";
+	document.addEventListener("click", (event) => {
+		const trigger = event.target instanceof Element ? event.target.closest(SELECTOR_DATA_TOGGLE$5) : null;
+		if (!trigger) return;
+		if (["A", "AREA"].includes(trigger.tagName)) event.preventDefault();
+		if (isDisabled(trigger)) return;
+		const toastEl = SelectorEngine.getElementFromSelector(trigger);
+		if (toastEl) Toast.getOrCreateInstance(toastEl).show();
 	});
 	// js/src/sortable.ts
 	/**
@@ -6520,11 +8690,11 @@
 	/**
 	* Constants
 	*/
-	var NAME$4 = "sortable";
-	var DATA_ATTRIBUTE = `data-${NAME$4}`;
+	var NAME$6 = "sortable";
+	var DATA_ATTRIBUTE = `data-${NAME$6}`;
 	var SELECTOR_DATA_SORTABLE = `[${DATA_ATTRIBUTE}]`;
-	var Default$4 = {};
-	var DefaultType$4 = {};
+	var Default$6 = {};
+	var DefaultType$6 = {};
 	/**
 	* Class definition
 	*
@@ -6541,13 +8711,13 @@
 			this._sortable = new window.Sortable(this._element, this._config);
 		}
 		static get Default() {
-			return Default$4;
+			return Default$6;
 		}
 		static get DefaultType() {
-			return DefaultType$4;
+			return DefaultType$6;
 		}
 		static get NAME() {
-			return NAME$4;
+			return NAME$6;
 		}
 		/** The SortableJS instance, for options the component does not expose. */
 		get sortable() {
@@ -6579,7 +8749,7 @@
 	/**
 	* Data API implementation
 	*/
-	initAll(SELECTOR_DATA_SORTABLE, Sortable);
+	registerPlugin(Sortable, { selector: SELECTOR_DATA_SORTABLE });
 	// js/src/otp-input.ts
 	/**
 	* --------------------------------------------------------------------------
@@ -6590,8 +8760,8 @@
 	/**
 	* Constants
 	*/
-	var NAME$3 = "otpInput";
-	var EVENT_KEY$1 = `.${`bs.${NAME$3}`}`;
+	var NAME$5 = "otpInput";
+	var EVENT_KEY$1 = `.${`bs.${NAME$5}`}`;
 	var EVENT_INPUT = `input${EVENT_KEY$1}`;
 	var EVENT_COMPLETE = `complete${EVENT_KEY$1}`;
 	var CLASS_NAME_INPUT = "otp-input";
@@ -6601,7 +8771,7 @@
 	var CLASS_NAME_SLOT_FILLED = "otp-slot-filled";
 	var CLASS_NAME_SLOT_ACTIVE = "otp-slot-active";
 	var CLASS_NAME_SEPARATOR = "otp-separator";
-	var SELECTOR_DATA_TOGGLE$2 = "[data-bs-toggle=\"otp\"], [data-tblr-toggle=\"otp\"]";
+	var SELECTOR_DATA_TOGGLE$4 = "[data-bs-toggle=\"otp\"], [data-tblr-toggle=\"otp\"]";
 	var SELECTOR_INPUT$1 = "input";
 	var SYNC_EVENTS = [
 		"blur",
@@ -6628,14 +8798,14 @@
 		}
 	};
 	var MAX_LENGTH = 32;
-	var Default$3 = {
+	var Default$5 = {
 		groups: null,
 		length: null,
 		mask: false,
 		separator: "·",
 		type: "numeric"
 	};
-	var DefaultType$3 = {
+	var DefaultType$5 = {
 		groups: "(array|null)",
 		length: "(number|null)",
 		mask: "boolean",
@@ -6659,8 +8829,11 @@
 			this._pointerActive = false;
 			this._pointerIndex = 0;
 			this._composedValue = null;
+			this._dispatching = false;
+			this._valueAtFocus = null;
+			this._offFormReset = null;
 			this._onInput = (event) => {
-				if (event.isComposing) return;
+				if (this._dispatching || event.isComposing) return;
 				const composed = this._composedValue;
 				this._composedValue = null;
 				if (composed !== null && composed === this._input.value) return;
@@ -6671,7 +8844,15 @@
 				this._composedValue = this._input.value;
 			};
 			this._onBeforeInput = (event) => this._handleBeforeInput(event);
+			this._onPaste = (event) => this._handlePaste(event);
 			this._onFocus = () => this._handleFocus();
+			this._onChange = () => {
+				if (!this._dispatching) this._valueAtFocus = this._input.value;
+			};
+			this._onBlur = () => {
+				if (this._valueAtFocus !== null && this._valueAtFocus !== this._input.value) this._dispatchNative("change");
+				this._valueAtFocus = null;
+			};
 			this._onPointerDown = (event) => this._handlePointerDown(event);
 			this._onPointerEnd = () => {
 				this._pointerActive = false;
@@ -6691,15 +8872,16 @@
 			this._addEventListeners();
 			this._render();
 			this._wasComplete = this._input.value.length === this._length;
+			this._offFormReset = onFormReset((form) => form === this._input.form, () => this._handleFormReset());
 		}
 		static get Default() {
-			return Default$3;
+			return Default$5;
 		}
 		static get DefaultType() {
-			return DefaultType$3;
+			return DefaultType$5;
 		}
 		static get NAME() {
-			return NAME$3;
+			return NAME$5;
 		}
 		getValue() {
 			return this._input.value;
@@ -6711,6 +8893,7 @@
 		}
 		clear() {
 			this._input.value = "";
+			this._wasComplete = false;
 			this._render();
 			this._input.focus();
 		}
@@ -6725,9 +8908,13 @@
 				super.dispose();
 				return;
 			}
+			this._offFormReset?.();
 			this._input.removeEventListener("input", this._onInput);
 			this._input.removeEventListener("beforeinput", this._onBeforeInput);
+			this._input.removeEventListener("paste", this._onPaste);
 			this._input.removeEventListener("focus", this._onFocus);
+			this._input.removeEventListener("change", this._onChange);
+			this._input.removeEventListener("blur", this._onBlur);
 			this._input.removeEventListener("pointerdown", this._onPointerDown);
 			this._input.removeEventListener("compositionend", this._onCompositionEnd);
 			for (const type of POINTER_END_EVENTS$1) this._input.removeEventListener(type, this._onPointerEnd);
@@ -6785,14 +8972,25 @@
 		_addEventListeners() {
 			this._input.addEventListener("input", this._onInput);
 			this._input.addEventListener("beforeinput", this._onBeforeInput);
+			this._input.addEventListener("paste", this._onPaste);
 			this._input.addEventListener("focus", this._onFocus);
+			this._input.addEventListener("change", this._onChange);
+			this._input.addEventListener("blur", this._onBlur);
 			this._input.addEventListener("pointerdown", this._onPointerDown);
 			this._input.addEventListener("compositionend", this._onCompositionEnd);
 			for (const type of POINTER_END_EVENTS$1) this._input.addEventListener(type, this._onPointerEnd);
 			document.addEventListener("selectionchange", this._onSelectionChange);
 			for (const type of SYNC_EVENTS) this._input.addEventListener(type, this._onSync);
 		}
+		_handleFormReset() {
+			this._input.value = this._sanitize(this._input.value);
+			this._composedValue = null;
+			this._wasComplete = this._input.value.length === this._length;
+			if (this._valueAtFocus !== null) this._valueAtFocus = this._input.value;
+			this._render();
+		}
 		_handleFocus() {
+			this._valueAtFocus = this._input.value;
 			if (this._pointerActive) {
 				this._pointerActive = false;
 				this._selectSlot(this._pointerIndex);
@@ -6808,6 +9006,24 @@
 			if (document.activeElement === this._input) this._selectSlot(this._firstEmptyIndex());
 			this._afterValueChange();
 		}
+		_handlePaste(event) {
+			const text = event.clipboardData?.getData("text");
+			if (!text || this._input.readOnly) return;
+			event.preventDefault();
+			const clean = [...text.replace(this._type.filter, "")];
+			if (clean.length === 0) return;
+			const before = this._input.value;
+			if (clean.length >= this._length) this._input.value = clean.slice(0, this._length).join("");
+			else {
+				const start = Math.min(this._input.selectionStart ?? 0, this._length - 1);
+				const end = this._input.selectionEnd ?? start;
+				const chars = [...this._input.value];
+				chars.splice(start, Math.max(end - start, clean.length), ...clean);
+				this._input.value = chars.join("").slice(0, this._length);
+			}
+			this._selectSlot(this._firstEmptyIndex());
+			this._afterValueChange(before, true);
+		}
 		_handleBeforeInput(event) {
 			const { inputType, data } = event;
 			if (inputType === "insertText" && data && data.length === 1) {
@@ -6820,7 +9036,7 @@
 				chars.splice(index, end - index, char);
 				this._input.value = chars.join("").slice(0, this._length);
 				this._selectSlot(index + 1);
-				this._afterValueChange();
+				this._afterValueChange(void 0, true);
 				return;
 			}
 			if (inputType === "deleteContentBackward") {
@@ -6838,7 +9054,7 @@
 					this._input.value = chars.join("");
 					this._selectSlot(start - 1);
 				}
-				this._afterValueChange(before);
+				this._afterValueChange(before, true);
 				return;
 			}
 			if (inputType === "deleteContentForward") {
@@ -6855,7 +9071,7 @@
 					this._input.value = chars.join("");
 				}
 				this._selectSlot(start);
-				this._afterValueChange(before);
+				this._afterValueChange(before, true);
 			}
 		}
 		_handlePointerDown(event) {
@@ -6879,11 +9095,20 @@
 			}
 			return null;
 		}
-		_afterValueChange(before) {
+		_afterValueChange(before, native = false) {
 			this._render();
 			if (before !== void 0 && before === this._input.value) return;
+			if (native) this._dispatchNative("input");
 			EventHandler.trigger(this._element, EVENT_INPUT, { value: this._input.value });
 			this._checkComplete();
+		}
+		_dispatchNative(type) {
+			this._dispatching = true;
+			try {
+				this._input.dispatchEvent(new Event(type, { bubbles: true }));
+			} finally {
+				this._dispatching = false;
+			}
 		}
 		_firstEmptyIndex() {
 			return Math.min(this._input.value.length, this._length - 1);
@@ -6917,7 +9142,352 @@
 	/**
 	* Data API implementation
 	*/
-	initAll(SELECTOR_DATA_TOGGLE$2, OtpInput);
+	registerPlugin(OtpInput, { selector: SELECTOR_DATA_TOGGLE$4 });
+	// js/src/phone-countries.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Tabler phone-countries.ts
+	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	var DIAL_CODES = "AD376 AE971 AF93 AG1 AI1 AL355 AM374 AO244 AR54 AS1 AT43 AU61 AW297 AX358 AZ994 BA387 BB1 BD880 BE32 BF226 BG359 BH973 BI257 BJ229 BL590 BM1 BN673 BO591 BQ599 BR55 BS1 BT975 BW267 BY375 BZ501 CA1 CC61 CD243 CF236 CG242 CH41 CI225 CK682 CL56 CM237 CN86 CO57 CR506 CU53 CV238 CW599 CX61 CY357 CZ420 DE49 DJ253 DK45 DM1 DO1 DZ213 EC593 EE372 EG20 EH212 ER291 ES34 ET251 FI358 FJ679 FK500 FM691 FO298 FR33 GA241 GB44 GD1 GE995 GF594 GG44 GH233 GI350 GL299 GM220 GN224 GP590 GQ240 GR30 GT502 GU1 GW245 GY592 HK852 HN504 HR385 HT509 HU36 ID62 IE353 IL972 IM44 IN91 IO246 IQ964 IR98 IS354 IT39 JE44 JM1 JO962 JP81 KE254 KG996 KH855 KI686 KM269 KN1 KP850 KR82 KW965 KY1 KZ7 LA856 LB961 LC1 LI423 LK94 LR231 LS266 LT370 LU352 LV371 LY218 MA212 MC377 MD373 ME382 MF590 MG261 MH692 MK389 ML223 MM95 MN976 MO853 MP1 MQ596 MR222 MS1 MT356 MU230 MV960 MW265 MX52 MY60 MZ258 NA264 NC687 NE227 NF672 NG234 NI505 NL31 NO47 NP977 NR674 NU683 NZ64 OM968 PA507 PE51 PF689 PG675 PH63 PK92 PL48 PM508 PR1 PS970 PT351 PW680 PY595 QA974 RE262 RO40 RS381 RU7 RW250 SA966 SB677 SC248 SD249 SE46 SG65 SH290 SI386 SJ47 SK421 SL232 SM378 SN221 SO252 SR597 SS211 ST239 SV503 SX1 SY963 SZ268 TC1 TD235 TG228 TH66 TJ992 TK690 TL670 TM993 TN216 TO676 TR90 TT1 TV688 TW886 TZ255 UA380 UG256 US1 UY598 UZ998 VA39 VC1 VE58 VG1 VI1 VN84 VU678 WF681 WS685 XK383 YE967 YT262 ZA27 ZM260 ZW263";
+	var MAIN_COUNTRY_OF_DIAL = {
+		"1": "us",
+		"7": "ru",
+		"39": "it",
+		"44": "gb",
+		"47": "no",
+		"61": "au",
+		"212": "ma",
+		"262": "re",
+		"358": "fi",
+		"590": "gp",
+		"599": "cw"
+	};
+	var FORMATS = [
+		["(###) ###-####", "us ca pr"],
+		["(###) ###-##-##", "ru kz"],
+		["(##) #####-####", "br"],
+		["##### ######", "gb"],
+		["### ########", "de"],
+		["## ## ## ## ##", "fr"],
+		["### ### ###", "pl pt cz ec"],
+		["#### ### ###", "au ro sk"],
+		["### ## ## ##", "es"],
+		["#### ## ## ##", "be"],
+		["### ### ####", "it gr co ie fi ae sa za nz"],
+		["## ########", "nl"],
+		["##-####-####", "jp"],
+		["###-####-####", "kr"],
+		["##### #####", "in"],
+		["## #### ####", "mx"],
+		["### #### ####", "cn"],
+		["### ### ## ##", "tr ua ch"],
+		["#### ######", "at"],
+		["### ## ###", "no"],
+		["## ## ## ##", "dk"],
+		["###-###-####", "il"],
+		["#### ####", "sg hk"],
+		["## ####-####", "ar"]
+	];
+	var TRUNK_ZERO = new Set("gb fr de au nl jp kr be at ch tr ua ie fi ro sk il za nz ae sa".split(" "));
+	var KEEP_ZERO = /* @__PURE__ */ new Set([
+		"it",
+		"sm",
+		"va"
+	]);
+	var GENERIC_FORMAT = "### ### ### ###";
+	var formatOfCountry = (iso) => FORMATS.find(([, countries]) => countries.split(" ").includes(iso))?.[0] ?? GENERIC_FORMAT;
+	var formatNumber = (digits, pattern) => {
+		let result = "";
+		let index = 0;
+		for (const char of pattern) {
+			if (index >= digits.length) break;
+			result += char === "#" ? digits[index++] : char;
+		}
+		const rest = digits.slice(index);
+		return rest ? `${result} ${rest.replace(/(\d{3})(?=\d)/g, "$1 ")}` : result;
+	};
+	var PHONE_COUNTRIES = DIAL_CODES.split(" ").map((entry) => ({
+		iso: entry.slice(0, 2).toLowerCase(),
+		dial: entry.slice(2)
+	}));
+	var countryOfDial = (dial) => MAIN_COUNTRY_OF_DIAL[dial] ?? PHONE_COUNTRIES.find((country) => country.dial === dial)?.iso;
+	// js/src/phone-input.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Tabler phone-input.ts
+	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME$4 = "phoneInput";
+	var EVENT_COUNTRY_CHANGE = `countrychange${`.${`bs.${NAME$4}`}`}`;
+	var SELECTOR_DATA_TOGGLE$3 = "[data-bs-toggle=\"phone-input\"], [data-tblr-toggle=\"phone-input\"]";
+	var MAX_DIAL_LENGTH = 4;
+	var MIN_DIGITS = 4;
+	var MAX_DIGITS = 15;
+	var INTERNATIONAL = /^\s*(\+|\D*00)/;
+	var Default$4 = {
+		autoDetect: true,
+		container: null,
+		country: "us",
+		countryLabel: "Country",
+		format: true,
+		hiddenInput: null,
+		locale: null,
+		onlyCountries: null,
+		preferredCountries: [],
+		searchPlaceholder: "Search…"
+	};
+	var DefaultType$4 = {
+		autoDetect: "boolean",
+		container: "(string|element|null)",
+		country: "string",
+		countryLabel: "string",
+		format: "boolean",
+		hiddenInput: "(string|null)",
+		locale: "(string|null)",
+		onlyCountries: "(array|string|null)",
+		preferredCountries: "(array|string)",
+		searchPlaceholder: "string"
+	};
+	var toCodes = (value) => (Array.isArray(value) ? value : value.split(",")).map((code) => String(code).trim().toLowerCase()).filter(Boolean);
+	var toLocale = (value) => {
+		try {
+			return Intl.getCanonicalLocales(value.replace(/_/g, "-"))[0] ?? "en";
+		} catch {
+			return "en";
+		}
+	};
+	/**
+	* Class definition
+	*
+	* A telephone `<input>` gets a country picker in front of it. The picker is a
+	* Combobox built from a hidden `<select>`; the input itself keeps the national
+	* number, and `getNumber()` (or the optional hidden input) gives the full
+	* number in the international format.
+	*/
+	var PhoneInput = class extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._onCountryChange = () => {
+				const country = this._countries.find((item) => item.iso === this._select.value);
+				if (country) {
+					this._applyCountry(country);
+					queueMicrotask(() => this._element.focus());
+				}
+			};
+			this._onInput = () => {
+				const value = this._element.value;
+				const prefix = INTERNATIONAL.exec(value);
+				if (this._config.autoDetect && prefix) {
+					const digits = value.replace(/\D/g, "").slice(prefix[1] === "+" ? 0 : 2);
+					for (let length = 1; length <= Math.min(MAX_DIAL_LENGTH, digits.length); length++) {
+						const country = this._pickCountry(digits.slice(0, length));
+						if (country) {
+							const rest = digits.slice(length);
+							this._applyCountry(country);
+							this._element.value = this._config.format && rest && TRUNK_ZERO.has(country.iso) && !rest.startsWith("0") ? `0${rest}` : rest;
+							break;
+						}
+					}
+				} else if (!this._config.format) {
+					const cleaned = value.replace(/[^\d\s\-().]/g, "");
+					if (cleaned !== value) this._element.value = cleaned;
+				}
+				this._formatValue();
+				this._updateHidden();
+			};
+			this._names = /* @__PURE__ */ new Map();
+			this._countries = this._listCountries();
+			this._country = this._countries.find((country) => country.iso === this._config.country.toLowerCase()) ?? this._countries[0];
+			this._initialCountry = this._country;
+			this._hidden = null;
+			this._select = this._createSelect();
+			this._wrapper = this._wrap();
+			this._combobox = this._createCombobox();
+			if (this._config.hiddenInput) {
+				this._hidden = Object.assign(document.createElement("input"), {
+					type: "hidden",
+					name: this._config.hiddenInput
+				});
+				this._wrapper.append(this._hidden);
+			}
+			this._select.addEventListener("change", this._onCountryChange);
+			this._element.addEventListener("input", this._onInput);
+			this._offFormReset = onFormReset((form) => form === this._element.form, () => {
+				this._applyCountry(this._initialCountry);
+				this._onInput();
+			});
+			this._onInput();
+		}
+		static get Default() {
+			return Default$4;
+		}
+		static get DefaultType() {
+			return DefaultType$4;
+		}
+		static get NAME() {
+			return NAME$4;
+		}
+		getNumber() {
+			const international = this._internationalDigits();
+			if (international !== null) return international ? `+${international}` : "";
+			const digits = this._nationalDigits();
+			return digits ? `+${this._country.dial}${digits}` : "";
+		}
+		getCountry() {
+			return this._country.iso;
+		}
+		getDialCode() {
+			return this._country.dial;
+		}
+		setCountry(iso) {
+			const country = this._countries.find((item) => item.iso === iso.toLowerCase());
+			if (country) this._applyCountry(country);
+		}
+		setNumber(number) {
+			this._element.value = number;
+			this._onInput();
+		}
+		isValid() {
+			const international = this._internationalDigits();
+			if (international !== null) {
+				const { dial } = this._country;
+				return international.startsWith(dial) && international.length - dial.length >= MIN_DIGITS && international.length <= MAX_DIGITS;
+			}
+			const digits = this._nationalDigits();
+			return digits.length >= MIN_DIGITS && this._country.dial.length + digits.length <= MAX_DIGITS;
+		}
+		dispose() {
+			this._offFormReset();
+			this._select.removeEventListener("change", this._onCountryChange);
+			this._element.removeEventListener("input", this._onInput);
+			this._combobox.dispose();
+			this._hidden?.remove();
+			this._wrapper.replaceWith(this._element);
+			super.dispose();
+		}
+		_listCountries() {
+			const only = this._config.onlyCountries === null ? null : toCodes(this._config.onlyCountries);
+			const preferred = toCodes(this._config.preferredCountries);
+			const locale = toLocale(this._config.locale || document.documentElement.lang);
+			let display;
+			try {
+				display = new Intl.DisplayNames([locale], { type: "region" });
+			} catch {
+				display = null;
+			}
+			const allowed = PHONE_COUNTRIES.filter((country) => !only || only.includes(country.iso));
+			const countries = allowed.length > 0 ? allowed : [...PHONE_COUNTRIES];
+			for (const { iso } of countries) {
+				let name = iso.toUpperCase();
+				try {
+					name = display?.of(name) ?? name;
+				} catch {}
+				this._names.set(iso, name);
+			}
+			const rank = (iso) => {
+				const index = preferred.indexOf(iso);
+				return index === -1 ? Number.POSITIVE_INFINITY : index;
+			};
+			return countries.sort((a, b) => {
+				const [rankA, rankB] = [rank(a.iso), rank(b.iso)];
+				return rankA === rankB ? this._names.get(a.iso).localeCompare(this._names.get(b.iso), locale) : rankA - rankB;
+			});
+		}
+		_createSelect() {
+			const input = this._element;
+			const size = input.classList.contains("form-control-sm") ? " form-select-sm" : input.classList.contains("form-control-lg") ? " form-select-lg" : "";
+			const select = document.createElement("select");
+			select.className = `form-select${size}`;
+			select.disabled = input.disabled;
+			select.setAttribute("aria-label", this._config.countryLabel);
+			for (const { iso, dial } of this._countries) {
+				const option = Object.assign(document.createElement("option"), {
+					value: iso,
+					textContent: this._names.get(iso),
+					selected: iso === this._country.iso
+				});
+				option.dataset.hint = `+${dial}`;
+				option.dataset.display = `+${dial}`;
+				option.dataset.customProperties = `<span class='flag flag-xs flag-country-${iso}'></span>`;
+				select.append(option);
+			}
+			return select;
+		}
+		_wrap() {
+			const wrapper = Object.assign(document.createElement("div"), { className: "phone-input" });
+			const group = Object.assign(document.createElement("div"), { className: "input-group phone-input-group" });
+			this._element.replaceWith(wrapper);
+			group.append(this._element);
+			wrapper.append(this._select, group);
+			return wrapper;
+		}
+		_createCombobox() {
+			const combobox = new Combobox(this._select, {
+				container: this._config.container,
+				searchPlaceholder: this._config.searchPlaceholder
+			});
+			this._element.parentElement.prepend(combobox._toggle);
+			if (combobox._menu.parentElement === this._wrapper) combobox._toggle.after(combobox._menu);
+			combobox._menu.classList.add("phone-input-menu");
+			return combobox;
+		}
+		_nationalDigits() {
+			const digits = this._element.value.replace(/\D/g, "");
+			return KEEP_ZERO.has(this._country.iso) ? digits : digits.replace(/^0+/, "");
+		}
+		_internationalDigits() {
+			const { value } = this._element;
+			const prefix = INTERNATIONAL.exec(value);
+			if (!prefix || !(this._config.autoDetect || prefix[1] === "+")) return null;
+			return value.replace(/\D/g, "").slice(prefix[1] === "+" ? 0 : 2);
+		}
+		_pickCountry(dial) {
+			const candidates = this._countries.filter((country) => country.dial === dial);
+			if (candidates.length === 0) return;
+			return candidates.find((country) => country === this._country) ?? candidates.find((country) => country.iso === countryOfDial(dial)) ?? candidates[0];
+		}
+		_applyCountry(country) {
+			const changed = country !== this._country;
+			this._country = country;
+			this._select.value = country.iso;
+			this._combobox.sync();
+			this._formatValue();
+			this._updateHidden();
+			if (changed) EventHandler.trigger(this._element, EVENT_COUNTRY_CHANGE, {
+				country: country.iso,
+				dialCode: country.dial
+			});
+		}
+		_updateHidden() {
+			if (this._hidden) this._hidden.value = this.getNumber();
+		}
+		_formatValue() {
+			if (!this._config.format) return;
+			const input = this._element;
+			const value = input.value;
+			if (INTERNATIONAL.test(value) && (this._config.autoDetect || value.trimStart().startsWith("+"))) return;
+			const caret = input.selectionStart ?? value.length;
+			const digitsBefore = value.slice(0, caret).replace(/\D/g, "").length;
+			const formatted = formatNumber(value.replace(/\D/g, ""), formatOfCountry(this._country.iso));
+			if (formatted === value) return;
+			input.value = formatted;
+			if (document.activeElement === input) {
+				let position = 0;
+				for (let seen = 0; position < formatted.length && seen < digitsBefore; position++) seen += /\d/.test(formatted[position]) ? 1 : 0;
+				input.setSelectionRange(position, position);
+			}
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	registerPlugin(PhoneInput, { selector: SELECTOR_DATA_TOGGLE$3 });
 	// js/src/sparkline.ts
 	/**
 	* --------------------------------------------------------------------------
@@ -6928,16 +9498,16 @@
 	/**
 	* Constants
 	*/
-	var NAME$2 = "sparkline";
-	var EVENT_KEY = `.${`bs.${NAME$2}`}`;
+	var NAME$3 = "sparkline";
+	var EVENT_KEY = `.${`bs.${NAME$3}`}`;
 	var EVENT_RENDERED = `rendered${EVENT_KEY}`;
 	var EVENT_UPDATED = `updated${EVENT_KEY}`;
 	var CLASS_NAME_SVG = "sparkline-svg";
 	var CLASS_NAME_LABEL = "sparkline-label";
-	var SELECTOR_DATA_TOGGLE$1 = `[data-bs-toggle="${NAME$2}"], [data-tblr-toggle="${NAME$2}"]`;
+	var SELECTOR_DATA_TOGGLE$2 = `[data-bs-toggle="${NAME$3}"], [data-tblr-toggle="${NAME$3}"]`;
 	var CSS_VAR_PREFIX = "--tblr-sparkline";
 	var SVG_NS = "http://www.w3.org/2000/svg";
-	var Default$2 = {
+	var Default$3 = {
 		type: "line",
 		values: [],
 		width: 80,
@@ -6953,7 +9523,7 @@
 		threshold: null,
 		animation: 300
 	};
-	var DefaultType$2 = {
+	var DefaultType$3 = {
 		type: "string",
 		values: "array",
 		width: "number",
@@ -6981,19 +9551,27 @@
 		const span = max - min;
 		return span === 0 ? 1 : span;
 	};
+	var toNumbers = (list) => list.filter((value) => value !== null && !(typeof value === "string" && value.trim() === "")).map(Number).filter(Number.isFinite);
+	var barLayout = (width, barGap, count) => {
+		const gap = count > 1 ? Math.min(barGap, width / (2 * count - 1)) : 0;
+		return {
+			barWidth: (width - gap * (count - 1)) / count,
+			gap
+		};
+	};
 	var parseNumberList = (input) => {
 		const raw = typeof input === "string" ? input.trim() : "";
 		if (!raw) return [];
 		if (raw.startsWith("[")) try {
 			const arr = JSON.parse(raw);
-			return Array.isArray(arr) ? arr.map(Number).filter(Number.isFinite) : [];
+			return Array.isArray(arr) ? toNumbers(arr) : [];
 		} catch {
 			return [];
 		}
-		return raw.split(",").map((value) => Number(value.trim())).filter(Number.isFinite);
+		return toNumbers(raw.split(","));
 	};
 	var toValues = (input) => {
-		if (Array.isArray(input)) return input.map(Number).filter(Number.isFinite);
+		if (Array.isArray(input)) return toNumbers(input);
 		if (typeof input === "number") return Number.isFinite(input) ? [input] : [];
 		return parseNumberList(input);
 	};
@@ -7051,13 +9629,13 @@
 			this.render();
 		}
 		static get Default() {
-			return Default$2;
+			return Default$3;
 		}
 		static get DefaultType() {
-			return DefaultType$2;
+			return DefaultType$3;
 		}
 		static get NAME() {
-			return NAME$2;
+			return NAME$3;
 		}
 		update(values) {
 			const serialized = Array.isArray(values) ? values.join(",") : String(values);
@@ -7238,8 +9816,7 @@
 			const svg = this._createSvg();
 			const { min, span } = rangeOf(cfg.values, cfg.min, cfg.max, 0, ...cfg.threshold === null ? [] : [cfg.threshold]);
 			const yOf = (value) => cfg.height - (value - min) / span * cfg.height;
-			const count = cfg.values.length;
-			const barWidth = (cfg.width - cfg.barGap * (count - 1)) / count;
+			const { barWidth, gap } = barLayout(cfg.width, cfg.barGap, cfg.values.length);
 			const zeroY = yOf(0);
 			if (min < 0) this._hairline(svg, zeroY, "zero");
 			if (cfg.threshold !== null) this._hairline(svg, yOf(cfg.threshold), "threshold", true);
@@ -7250,7 +9827,7 @@
 				const below = cfg.threshold === null ? value < 0 : value < cfg.threshold;
 				const bar = svgEl("rect");
 				setAttr(bar, {
-					x: i * (barWidth + cfg.barGap),
+					x: i * (barWidth + gap),
 					y: top,
 					width: barWidth,
 					height: bottom - top,
@@ -7264,8 +9841,7 @@
 		_renderTristate() {
 			const cfg = this._config;
 			const svg = this._createSvg();
-			const count = cfg.values.length;
-			const barWidth = (cfg.width - cfg.barGap * (count - 1)) / count;
+			const { barWidth, gap } = barLayout(cfg.width, cfg.barGap, cfg.values.length);
 			const zeroY = cfg.height / 2;
 			const tick = Math.min(2, zeroY);
 			this._hairline(svg, zeroY, "zero");
@@ -7285,7 +9861,7 @@
 					fill: "track"
 				};
 				setAttr(bar, {
-					x: i * (barWidth + cfg.barGap),
+					x: i * (barWidth + gap),
 					y: attrs.y,
 					width: barWidth,
 					height: attrs.height,
@@ -7335,7 +9911,7 @@
 	/**
 	* Data API implementation
 	*/
-	initAll(SELECTOR_DATA_TOGGLE$1, Sparkline);
+	registerPlugin(Sparkline, { selector: SELECTOR_DATA_TOGGLE$2 });
 	// js/src/strength.ts
 	/**
 	* --------------------------------------------------------------------------
@@ -7346,12 +9922,12 @@
 	/**
 	* Constants
 	*/
-	var NAME$1 = "strength";
-	var EVENT_CHANGE$1 = `change${`.${`bs.${NAME$1}`}`}`;
+	var NAME$2 = "strength";
+	var EVENT_CHANGE$2 = `change${`.${`bs.${NAME$2}`}`}`;
 	var CLASS_NAME_ACTIVE = "active";
-	var SELECTOR_DATA_STRENGTH = `[data-bs-${NAME$1}], [data-tblr-${NAME$1}]`;
-	var SELECTOR_SEGMENT = `.${NAME$1}-segment`;
-	var SELECTOR_TEXT = `.${NAME$1}-text`;
+	var SELECTOR_DATA_STRENGTH = `[data-bs-${NAME$2}], [data-tblr-${NAME$2}]`;
+	var SELECTOR_SEGMENT = `.${NAME$2}-segment`;
+	var SELECTOR_TEXT = `.${NAME$2}-text`;
 	var SELECTOR_PASSWORD = "input[type=\"password\"]";
 	var LEVELS = [
 		"weak",
@@ -7359,7 +9935,7 @@
 		"good",
 		"strong"
 	];
-	var Default$1 = {
+	var Default$2 = {
 		input: null,
 		minLength: 8,
 		messages: {
@@ -7385,7 +9961,7 @@
 		],
 		scorer: null
 	};
-	var DefaultType$1 = {
+	var DefaultType$2 = {
 		input: "(string|null)",
 		minLength: "number",
 		messages: "object",
@@ -7408,6 +9984,7 @@
 			this._text = null;
 			this._emptyText = "";
 			this._level = null;
+			this._offFormReset = null;
 			this._onInput = () => this.evaluate();
 			if (!this._element) return;
 			this._input = this._getInput();
@@ -7417,16 +9994,17 @@
 			this._setUpAria();
 			if (!this._input) return;
 			this._input.addEventListener("input", this._onInput);
+			this._offFormReset = onFormReset((form) => form === this._input.form, () => this.evaluate());
 			this.evaluate();
 		}
 		static get Default() {
-			return Default$1;
+			return Default$2;
 		}
 		static get DefaultType() {
-			return DefaultType$1;
+			return DefaultType$2;
 		}
 		static get NAME() {
-			return NAME$1;
+			return NAME$2;
 		}
 		get level() {
 			return this._level;
@@ -7439,12 +10017,13 @@
 			if (level === this._level) return;
 			this._level = level;
 			this._render(level);
-			EventHandler.trigger(this._element, EVENT_CHANGE$1, {
+			EventHandler.trigger(this._element, EVENT_CHANGE$2, {
 				strength: level,
 				score
 			});
 		}
 		dispose() {
+			this._offFormReset?.();
 			this._input?.removeEventListener("input", this._onInput);
 			super.dispose();
 		}
@@ -7452,11 +10031,11 @@
 			return {
 				...config,
 				messages: {
-					...Default$1.messages,
+					...Default$2.messages,
 					...config.messages
 				},
 				weights: {
-					...Default$1.weights,
+					...Default$2.weights,
 					...config.weights
 				}
 			};
@@ -7521,7 +10100,7 @@
 	/**
 	* Data API implementation
 	*/
-	initAll(SELECTOR_DATA_STRENGTH, Strength);
+	registerPlugin(Strength, { selector: SELECTOR_DATA_STRENGTH });
 	// js/src/number-input.ts
 	/**
 	* --------------------------------------------------------------------------
@@ -7532,15 +10111,15 @@
 	/**
 	* Constants
 	*/
-	var NAME = "numberInput";
-	var DATA_NAME = "number-input";
-	var EVENT_CHANGE = `change${`.${`bs.${NAME}`}`}`;
+	var NAME$1 = "numberInput";
+	var DATA_NAME$1 = "number-input";
+	var EVENT_CHANGE$1 = `change${`.${`bs.${NAME$1}`}`}`;
 	var CLASS_NAME_NUMBER_INPUT = "number-input";
 	var CLASS_NAME_BUTTON = "btn btn-icon";
-	var SELECTOR_DATA_TOGGLE = `[data-bs-toggle="${DATA_NAME}"], [data-tblr-toggle="${DATA_NAME}"]`;
+	var SELECTOR_DATA_TOGGLE$1 = `[data-bs-toggle="${DATA_NAME$1}"], [data-tblr-toggle="${DATA_NAME$1}"]`;
 	var SELECTOR_INPUT = "input";
-	var SELECTOR_ACTION = `[data-bs-${DATA_NAME}-action], [data-tblr-${DATA_NAME}-action]`;
-	var ATTRIBUTES_ACTION = [`data-bs-${DATA_NAME}-action`, `data-tblr-${DATA_NAME}-action`];
+	var SELECTOR_ACTION = `[data-bs-${DATA_NAME$1}-action], [data-tblr-${DATA_NAME$1}-action]`;
+	var ATTRIBUTES_ACTION = [`data-bs-${DATA_NAME$1}-action`, `data-tblr-${DATA_NAME$1}-action`];
 	var ATTRIBUTE_ACTION = ATTRIBUTES_ACTION[0];
 	var SIZES = ["sm", "lg"];
 	var KEY_UP = "ArrowUp";
@@ -7552,7 +10131,8 @@
 		"pointercancel",
 		"pointerleave"
 	];
-	var Default = {
+	var POINTER_ABORT_EVENTS = /* @__PURE__ */ new Set(["pointercancel", "pointerleave"]);
+	var Default$1 = {
 		min: null,
 		max: null,
 		step: null,
@@ -7562,7 +10142,7 @@
 		decrementLabel: "Decrease",
 		incrementLabel: "Increase"
 	};
-	var DefaultType = {
+	var DefaultType$1 = {
 		min: "(number|null)",
 		max: "(number|null)",
 		step: "(number|null)",
@@ -7571,6 +10151,10 @@
 		repeatInterval: "number",
 		decrementLabel: "string",
 		incrementLabel: "string"
+	};
+	var decimalsOf = (value) => {
+		const [mantissa, exponent = "0"] = String(value).split("e");
+		return Math.min(100, Math.max(0, (mantissa.split(".")[1]?.length ?? 0) - Number(exponent)));
 	};
 	/**
 	* Class definition
@@ -7594,14 +10178,16 @@
 			this._max = Number.POSITIVE_INFINITY;
 			this._step = 1;
 			this._precision = 0;
+			this._rounds = true;
 			this._disallowed = /[^0-9]/g;
 			this._holdTimer = null;
 			this._repeatTimer = null;
 			this._held = false;
 			this._lastValue = "";
+			this._offFormReset = null;
 			this._onClick = (event) => this._handleClick(event);
 			this._onPointerDown = (event) => this._handlePointerDown(event);
-			this._onPointerEnd = () => this._stopRepeat();
+			this._onPointerEnd = (event) => this._handlePointerEnd(event);
 			this._onKeyDown = (event) => this._handleKeyDown(event);
 			this._onBeforeInput = (event) => this._handleBeforeInput(event);
 			this._onInputChange = () => this._handleInputChange();
@@ -7617,13 +10203,13 @@
 			this._update();
 		}
 		static get Default() {
-			return Default;
+			return Default$1;
 		}
 		static get DefaultType() {
-			return DefaultType;
+			return DefaultType$1;
 		}
 		static get NAME() {
-			return NAME;
+			return NAME$1;
 		}
 		getValue() {
 			return this._parse(this._input?.value ?? "");
@@ -7641,6 +10227,7 @@
 		}
 		dispose() {
 			this._stopRepeat();
+			this._offFormReset?.();
 			if (this._input) {
 				this._input.removeEventListener("keydown", this._onKeyDown);
 				this._input.removeEventListener("beforeinput", this._onBeforeInput);
@@ -7685,17 +10272,24 @@
 			this._max = this._config.max ?? attribute("max") ?? Number.POSITIVE_INFINITY;
 			const step = this._config.step ?? attribute("step");
 			this._step = step !== null && step > 0 ? step : 1;
-			const decimals = String(this._step).split(".")[1];
-			this._precision = decimals ? decimals.length : 0;
-			const allowed = `0-9${this._min < 0 ? "-" : ""}${this._precision > 0 ? ".," : ""}`;
+			this._rounds = !(this._config.step === null && input.getAttribute("step")?.trim().toLowerCase() === "any");
+			this._precision = Math.max(decimalsOf(this._step), decimalsOf(this._min));
+			const allowed = `0-9${this._min < 0 ? "-" : ""}${this._allowsDecimals() ? ".," : ""}`;
 			this._disallowed = new RegExp(`[^${allowed}]`, "g");
+		}
+		_allowsDecimals() {
+			return !this._rounds || this._precision > 0 || decimalsOf(this._max) > 0;
 		}
 		_setUpInput() {
 			const input = this._input;
 			if (input.type !== "number") {
 				input.setAttribute("role", "spinbutton");
-				if (!input.hasAttribute("inputmode")) input.setAttribute("inputmode", this._precision > 0 ? "decimal" : "numeric");
+				if (!input.hasAttribute("inputmode")) input.setAttribute("inputmode", this._allowsDecimals() ? "decimal" : "numeric");
 			}
+			this._readInput();
+		}
+		_readInput() {
+			const input = this._input;
 			const current = this._parse(input.value);
 			if (current !== null) input.value = this._format(this._clamp(current));
 			this._lastValue = input.value;
@@ -7706,6 +10300,10 @@
 			input.addEventListener("beforeinput", this._onBeforeInput);
 			input.addEventListener("change", this._onInputChange);
 			input.addEventListener("blur", this._onInputChange);
+			this._offFormReset = onFormReset((form) => form === input.form, () => {
+				this._readInput();
+				this._update();
+			});
 			for (const button of this._buttons) {
 				button.addEventListener("click", this._onClick);
 				button.addEventListener("pointerdown", this._onPointerDown);
@@ -7732,14 +10330,23 @@
 			const button = event.currentTarget;
 			const action = this._actionOf(button);
 			this._stopRepeat();
+			this._held = false;
 			if (!this._config.repeat || !action || isDisabled(button) || this._isLocked()) return;
 			if (event.pointerType === "mouse") event.preventDefault();
+			const step = () => {
+				this._runAction(action);
+				if (isDisabled(button)) this._held = false;
+			};
 			this._holdTimer = setTimeout(() => {
 				this._holdTimer = null;
 				this._held = true;
-				this._runAction(action);
-				this._repeatTimer = setInterval(() => this._runAction(action), this._config.repeatInterval);
+				this._repeatTimer = setInterval(step, this._config.repeatInterval);
+				step();
 			}, this._config.repeatDelay);
+		}
+		_handlePointerEnd(event) {
+			this._stopRepeat();
+			if (POINTER_ABORT_EVENTS.has(event.type)) this._held = false;
 		}
 		_stopRepeat() {
 			if (this._holdTimer !== null) {
@@ -7762,14 +10369,14 @@
 				[KEY_HOME]: () => this._commit(this._min),
 				[KEY_END]: () => this._commit(this._max)
 			}[event.key];
-			if (!handler) return;
+			if (!handler || this._isLocked()) return;
 			if (event.key === KEY_HOME && !Number.isFinite(this._min) || event.key === KEY_END && !Number.isFinite(this._max)) return;
 			event.preventDefault();
 			handler();
 		}
 		_handleBeforeInput(event) {
 			const { data, inputType } = event;
-			if (!data || !inputType.startsWith("insert")) return;
+			if (!data || !inputType.startsWith("insert") || this._input.type === "number") return;
 			const clean = data.replace(this._disallowed, "");
 			if (clean === data) return;
 			event.preventDefault();
@@ -7803,17 +10410,21 @@
 		}
 		_commit(value) {
 			const input = this._input;
-			const previousValue = this.getValue();
-			const next = this._clamp(value);
-			const formatted = this._format(next);
-			const changed = input.value !== formatted;
+			const previousValue = this._parse(this._lastValue);
+			const formatted = this._format(this._clamp(value));
+			const next = Number(formatted);
+			const changed = this._lastValue !== formatted;
+			const rewritten = input.value !== formatted;
 			input.value = formatted;
 			this._lastValue = formatted;
 			this._update();
+			if (!changed && !rewritten) return;
+			if (rewritten) {
+				input.dispatchEvent(new Event("input", { bubbles: true }));
+				input.dispatchEvent(new Event("change", { bubbles: true }));
+			}
 			if (!changed) return;
-			input.dispatchEvent(new Event("input", { bubbles: true }));
-			input.dispatchEvent(new Event("change", { bubbles: true }));
-			EventHandler.trigger(this._element, EVENT_CHANGE, {
+			EventHandler.trigger(this._element, EVENT_CHANGE$1, {
 				value: next,
 				previousValue
 			});
@@ -7833,7 +10444,8 @@
 			return Number.isFinite(parsed) ? parsed : null;
 		}
 		_format(value) {
-			return value.toFixed(this._precision);
+			if (value !== this._min && value !== this._max) value = this._clamp(Number(this._rounds ? value.toFixed(this._precision) : value.toPrecision(15)));
+			return value.toFixed(Math.min(100, Math.max(this._precision, decimalsOf(value))));
 		}
 		_update() {
 			const input = this._input;
@@ -7854,7 +10466,187 @@
 	/**
 	* Data API implementation
 	*/
-	initAll(SELECTOR_DATA_TOGGLE, NumberInput);
+	registerPlugin(NumberInput, { selector: SELECTOR_DATA_TOGGLE$1 });
+	// js/src/select-all.ts
+	/**
+	* --------------------------------------------------------------------------
+	* Tabler select-all.ts
+	* Licensed under MIT (https://github.com/tabler/tabler/blob/dev/LICENSE)
+	* --------------------------------------------------------------------------
+	*/
+	/**
+	* Constants
+	*/
+	var NAME = "selectAll";
+	var DATA_NAME = "select-all";
+	var EVENT_CHANGE = `change${`.${`bs.${NAME}`}`}`;
+	var SELECTOR_DATA_TOGGLE = `[data-bs-toggle="${DATA_NAME}"], [data-tblr-toggle="${DATA_NAME}"]`;
+	var SELECTOR_CHECK = `[data-bs-${DATA_NAME}-check], [data-tblr-${DATA_NAME}-check]`;
+	var SELECTOR_COUNT = `[data-bs-${DATA_NAME}-count], [data-tblr-${DATA_NAME}-count]`;
+	var SELECTOR_TOTAL = `[data-bs-${DATA_NAME}-total], [data-tblr-${DATA_NAME}-total]`;
+	var Default = {
+		items: ".table-selectable-check, .list-group-selectable-check",
+		range: true
+	};
+	var DefaultType = {
+		items: "string",
+		range: "boolean"
+	};
+	/**
+	* Class definition
+	*
+	* Ties a "select all" checkbox to the item checkboxes of a table or a list.
+	* The checkbox checks or unchecks every enabled item, turns indeterminate
+	* while only some are checked, and the counters show how many are selected.
+	* Listeners sit on the element itself, and rows added or removed later
+	* refresh the state on their own.
+	*/
+	var SelectAll = class extends BaseComponent {
+		constructor(element, config) {
+			super(element, config);
+			this._lastItem = null;
+			this._silent = false;
+			this._observer = null;
+			this._offFormReset = null;
+			this._onChange = (event) => this._handleChange(event);
+			this._onClick = (event) => this._handleClick(event);
+			if (!this._element) return;
+			this._element.addEventListener("change", this._onChange);
+			this._element.addEventListener("click", this._onClick);
+			this._observer = new MutationObserver((records) => this._handleMutations(records));
+			this._observer.observe(this._element, {
+				childList: true,
+				subtree: true
+			});
+			this._offFormReset = onFormReset((form) => this._items().some((item) => item.form === form), () => this.update());
+			this.update();
+		}
+		static get Default() {
+			return Default;
+		}
+		static get DefaultType() {
+			return DefaultType;
+		}
+		static get NAME() {
+			return NAME;
+		}
+		getSelected() {
+			return this._items().filter((item) => item.checked);
+		}
+		selectAll() {
+			this._setAll(true);
+		}
+		deselectAll() {
+			this._setAll(false);
+		}
+		update() {
+			const items = this._items();
+			const selected = items.filter((item) => item.checked).length;
+			const enabled = items.filter((item) => !item.matches(":disabled"));
+			const allChecked = enabled.length > 0 && enabled.every((item) => item.checked);
+			for (const check of this._checks()) {
+				check.checked = allChecked;
+				check.indeterminate = selected > 0 && !allChecked;
+				check.disabled = enabled.length === 0;
+			}
+			for (const count of SelectorEngine.find(SELECTOR_COUNT, this._element)) count.textContent = String(selected);
+			for (const total of SelectorEngine.find(SELECTOR_TOTAL, this._element)) total.textContent = String(items.length);
+		}
+		dispose() {
+			this._element.removeEventListener("change", this._onChange);
+			this._element.removeEventListener("click", this._onClick);
+			this._offFormReset?.();
+			this._observer?.disconnect();
+			this._observer = null;
+			super.dispose();
+		}
+		_checks() {
+			return SelectorEngine.find(SELECTOR_CHECK, this._element);
+		}
+		_items() {
+			return SelectorEngine.find(this._config.items, this._element).filter((item) => !item.matches(SELECTOR_CHECK));
+		}
+		_setAll(checked) {
+			const changed = this._items().filter((item) => !item.matches(":disabled") && item.checked !== checked);
+			for (const item of changed) item.checked = checked;
+			this._commit(changed);
+		}
+		_handleChange(event) {
+			const target = event.target;
+			if (this._silent || !(target instanceof HTMLInputElement)) return;
+			if (target.matches(SELECTOR_CHECK)) {
+				this._setAll(target.checked);
+				return;
+			}
+			if (this._isItem(target)) this._commit([]);
+		}
+		_handleClick(event) {
+			const target = event.target;
+			if (!this._isItem(target)) return;
+			const previous = this._lastItem;
+			this._lastItem = target;
+			if (!this._config.range || !event.shiftKey || !previous || previous === target) return;
+			const items = this._items();
+			const from = items.indexOf(previous);
+			const to = items.indexOf(target);
+			if (from === -1 || to === -1) return;
+			const changed = items.slice(Math.min(from, to), Math.max(from, to) + 1).filter((item) => item !== target && !item.matches(":disabled") && item.checked !== target.checked);
+			for (const item of changed) item.checked = target.checked;
+			this._dispatch(changed);
+		}
+		_handleMutations(records) {
+			const isElement = (node) => node instanceof Element;
+			const hasItem = (node) => node.matches(this._config.items) || node.querySelector(this._config.items) !== null;
+			if (records.some((record) => [...record.removedNodes].some(isElement) || [...record.addedNodes].filter(isElement).some(hasItem))) {
+				this._lastItem = this._lastItem?.isConnected ? this._lastItem : null;
+				this.update();
+			}
+		}
+		_isItem(element) {
+			return element instanceof HTMLInputElement && element.matches(this._config.items) && !element.matches(SELECTOR_CHECK) && this._element.contains(element);
+		}
+		_dispatch(changed) {
+			this._silent = true;
+			for (const item of changed) {
+				item.dispatchEvent(new Event("input", { bubbles: true }));
+				item.dispatchEvent(new Event("change", { bubbles: true }));
+			}
+			this._silent = false;
+		}
+		_commit(changed) {
+			this._dispatch(changed);
+			this.update();
+			const selected = this.getSelected();
+			EventHandler.trigger(this._element, EVENT_CHANGE, {
+				selected,
+				count: selected.length,
+				total: this._items().length
+			});
+		}
+	};
+	/**
+	* Data API implementation
+	*/
+	registerPlugin(SelectAll, { selector: SELECTOR_DATA_TOGGLE });
+	// js/src/init.ts
+	/**
+	* Creates the Tabler plugins for the markup under `root`, the way the bundle
+	* does for the whole page on load. Call it after adding HTML to the page, for
+	* example after an HTMX swap or a fetched fragment. Elements that already have
+	* an instance are left alone.
+	*/
+	var init = (root = document) => {
+		for (const registration of getRegistry()) initRegistration(registration, root);
+	};
+	/**
+	* Disposes every registered plugin instance, Tabler's and Bootstrap's, on the
+	* elements under `root`. Call it before removing or replacing markup, so the
+	* instances release their listeners, observers and timers.
+	*/
+	var dispose = (root = document) => {
+		const plugins = new Set(getRegistry().map((registration) => registration.Plugin));
+		for (const element of withDescendants(root)) for (const Plugin of plugins) Plugin.getInstance(element)?.dispose();
+	};
 	// js/src/deprecated.ts
 	var deprecated_exports = /* @__PURE__ */ __exportAll({
 		getColor: () => getColor,
@@ -7881,20 +10673,24 @@
 	};
 	exports.Alert = Alert;
 	exports.Autosize = Autosize;
+	exports.Banner = Banner;
 	exports.Button = Button;
 	exports.Carousel = Carousel;
 	exports.Clipboard = Clipboard;
 	exports.Collapse = Collapse;
+	exports.Combobox = Combobox;
 	exports.Confetti = Confetti;
 	exports.CountUp = CountUp;
 	exports.Datepicker = Datepicker;
 	exports.Dropdown = Dropdown;
+	exports.Dropzone = Dropzone;
 	exports.InputMask = InputMask;
 	exports.Modal = Modal;
 	exports.NavOverflow = NavOverflow;
 	exports.NumberInput = NumberInput;
 	exports.Offcanvas = Offcanvas;
 	exports.OtpInput = OtpInput;
+	exports.PhoneInput = PhoneInput;
 	exports.Popover = Popover;
 	Object.defineProperty(exports, "Popper", {
 		enumerable: true,
@@ -7903,14 +10699,18 @@
 		}
 	});
 	exports.ScrollSpy = ScrollSpy;
+	exports.SelectAll = SelectAll;
 	exports.Sortable = Sortable;
 	exports.Sparkline = Sparkline;
 	exports.Strength = Strength;
 	exports.SwitchIcon = SwitchIcon;
 	exports.Tab = Tab;
 	exports.Toast = Toast;
+	exports.Toggler = Toggler;
 	exports.Tooltip = Tooltip;
 	exports.bootstrap = bootstrap;
+	exports.dispose = dispose;
+	exports.init = init;
 	Object.defineProperty(exports, "tabler", {
 		enumerable: true,
 		get: function() {
